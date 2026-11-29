@@ -4,4 +4,5 @@ output/
 *.db
 .venv/
 *.csv
+!APP/ml/labeled_ai_batch*.csv
 !APP/ml/labeled_data.csv
