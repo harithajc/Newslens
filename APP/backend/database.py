@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Dict, Generator, Iterable, List, Optional
+from typing import Dict, Generator, Iterable, List, Optional, Set
 from zoneinfo import ZoneInfo
 
 if __package__:
@@ -206,5 +206,17 @@ def get_story_by_id(story_id: str) -> Optional[Dict[str, str]]:
         ).fetchone()
 
     return dict(row) if row else None
+
+
+def get_story_ids() -> Set[str]:
+    """Return all story IDs currently saved in the database."""
+    create_table()
+
+    with _connection_scope() as connection:
+        rows = connection.execute("SELECT id FROM stories").fetchall()
+
+    return {row["id"] for row in rows}
+
+
 create_table()
 migrate_published_dates()

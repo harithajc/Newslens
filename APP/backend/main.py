@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .database import (
     get_story_by_id,
+    get_story_ids,
     get_stories,
     migrate_published_dates,
     migrate_story_text,
@@ -90,7 +91,10 @@ app.mount("/comics", StaticFiles(directory=OUTPUT_DIR), name="comics")
 # ---- News refresh (manual and every 30 minutes) ----
 def refresh_news() -> Dict[str, int]:
     """Fetch and save headlines, then print the refresh result."""
-    stories = fetch_all_feeds()
+    stories = fetch_all_feeds(
+        limit=None,
+        existing_story_ids=get_story_ids(),
+    )
     saved = save_stories(stories)
     print(
         f"News refresh: fetched={len(stories)}, saved={saved}",

@@ -68,12 +68,39 @@ class StoryFeatureTests(unittest.TestCase):
         self.assertEqual([repeated_link, unique_link], [s["link"] for s in stories])
         self.assertEqual(["India", "Business"], [s["section"] for s in stories])
 
+    def test_fetch_all_feeds_returns_all_entries_and_reports_database_novelty(self):
+        entries = [
+            {"link": f"https://example.com/story-{index}", "title": f"Story {index}"}
+            for index in range(12)
+        ]
+        existing_id = hashlib.md5(entries[0]["link"].encode()).hexdigest()[:10]
+        output = io.StringIO()
+
+        with patch.object(fetch_news, "FEEDS", {"India": "india-url"}), patch.object(
+            fetch_news.feedparser,
+            "parse",
+            return_value=SimpleNamespace(entries=entries),
+        ), redirect_stdout(output):
+            stories = fetch_news.fetch_all_feeds(existing_story_ids={existing_id})
+
+        self.assertEqual(12, len(stories))
+        self.assertIn(
+            "India: entries=12, not already in database=11",
+            output.getvalue(),
+        )
+
     def test_fetch_all_feeds_skips_failures_and_empty_feeds(self):
-        feeds = {"Failed": "failed-url", "Empty": "empty-url", "Good": "good-url"}
+        feeds = {
+            "Failed": "failed-url",
+            "Empty": "empty-url",
+            "Malformed": "malformed-url",
+            "Good": "good-url",
+        }
         good_entry = {"link": "https://example.com/good", "title": "Good story"}
         parsed_feeds = [
             RuntimeError("network error"),
             SimpleNamespace(entries=[]),
+            SimpleNamespace(bozo=True, entries=[good_entry]),
             SimpleNamespace(entries=[good_entry]),
         ]
         output = io.StringIO()
@@ -84,10 +111,33 @@ class StoryFeatureTests(unittest.TestCase):
             stories = fetch_news.fetch_all_feeds()
 
         self.assertEqual(["Good"], [story["section"] for story in stories])
-        self.assertEqual(2, output.getvalue().count("Warning:"))
-        self.assertIn("Failed: 0 stories", output.getvalue())
-        self.assertIn("Empty: 0 stories", output.getvalue())
-        self.assertIn("Good: 1 story", output.getvalue())
+        self.assertEqual(3, output.getvalue().count("Warning:"))
+        self.assertIn("Failed: entries=0", output.getvalue())
+        self.assertIn("Empty: entries=0", output.getvalue())
+        self.assertIn(
+            "Malformed: entries=1, not already in database=1 (fetch failed)",
+            output.getvalue(),
+        )
+        self.assertIn("Good: entries=1", output.getvalue())
+
+    def test_refresh_news_keeps_return_shape_and_fetches_all_stories(self):
+        existing_ids = {"already-saved"}
+        unique_stories = [
+            {"id": "story-one", "link": "https://example.com/1"},
+            {"id": "story-two", "link": "https://example.com/2"},
+        ]
+        with patch.object(main, "get_story_ids", return_value=existing_ids), patch.object(
+            main, "fetch_all_feeds", return_value=unique_stories
+        ) as fetch, patch.object(main, "save_stories", return_value=2), redirect_stdout(
+            io.StringIO()
+        ):
+            result = main.refresh_news()
+
+        self.assertEqual({"fetched": 2, "saved": 2}, result)
+        fetch.assert_called_once_with(
+            limit=None,
+            existing_story_ids=existing_ids,
+        )
 
     def test_stories_route_adds_both_flags(self):
         database_stories = [

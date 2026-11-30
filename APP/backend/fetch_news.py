@@ -37,41 +37,63 @@ def fetch_headlines(limit=10, feed_name="Top"):
     ]
 
 
-def fetch_all_feeds(limit=10):
+def fetch_all_feeds(limit=None, existing_story_ids=None):
     """Fetch every configured feed and skip feeds that fail."""
     combined = []
     seen_links = set()
+    existing_story_ids = existing_story_ids or set()
     for feed_name in FEEDS:
+        entry_count = 0
+        new_count = 0
         try:
             feed = feedparser.parse(FEEDS[feed_name])
+            entries = getattr(feed, "entries", [])
+            entry_count = len(entries)
+            selected_entries = entries if limit is None else entries[:limit]
+            feed_stories = [
+                _story_from_entry(entry, feed_name)
+                for entry in selected_entries
+            ]
+            new_count = sum(
+                story["id"] not in existing_story_ids for story in feed_stories
+            )
             if getattr(feed, "bozo", False):
                 print(
-                    f"Warning: {feed_name}: 0 stories (fetch failed); skipping.",
+                    f"Warning: {feed_name}: entries={entry_count}, "
+                    f"not already in database={new_count} "
+                    "(fetch failed); skipping.",
                     flush=True,
                 )
                 continue
-            entries = getattr(feed, "entries", [])
             if not entries:
                 print(
-                    f"Warning: {feed_name}: 0 stories (no entries); skipping.",
+                    f"Warning: {feed_name}: entries=0, "
+                    "not already in database=0 (no entries); skipping.",
                     flush=True,
                 )
                 continue
 
-            story_count = len(entries)
-            story_label = "story" if story_count == 1 else "stories"
-            print(f"{feed_name}: {story_count} {story_label}", flush=True)
-            for entry in entries[:limit]:
-                story = _story_from_entry(entry, feed_name)
+            unique_feed_stories = []
+            feed_links = set()
+            for story in feed_stories:
                 link = story["link"]
-                if link and link in seen_links:
-                    continue
                 if link:
-                    seen_links.add(link)
-                combined.append(story)
+                    if link in seen_links or link in feed_links:
+                        continue
+                    feed_links.add(link)
+                unique_feed_stories.append(story)
+
+            combined.extend(unique_feed_stories)
+            seen_links.update(feed_links)
+            print(
+                f"{feed_name}: entries={entry_count}, "
+                f"not already in database={new_count}",
+                flush=True,
+            )
         except Exception as exc:
             print(
-                f"Warning: {feed_name}: 0 stories "
+                f"Warning: {feed_name}: entries={entry_count}, "
+                f"not already in database={new_count} "
                 f"({type(exc).__name__}); skipping.",
                 flush=True,
             )
