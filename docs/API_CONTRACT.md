@@ -12,3 +12,34 @@ The frontend must hide **See as comic** when `comic_available` is false or `sens
 ## Comics
 
 Existing comic routes and response fields remain available. The v2 comic responses include the additional `sensitive` boolean.
+
+### PanelPulse v2
+
+Both routes return `201 Created`.
+
+#### `POST /api/v2/comics`
+
+Create a comic from a supplied story. The JSON request body accepts:
+
+```json
+{
+  "headline": "A story headline",
+  "summary": "A short story summary",
+  "source_url": "https://example.com/story"
+}
+```
+
+`headline` is required (1–300 characters). `summary` and `source_url` are optional and default to an empty string; their maximum lengths are 2,000 and 2,048 characters respectively.
+
+#### `POST /api/v2/stories/{story_id}/comic`
+
+Create a comic from a saved story. The story id is supplied in the URL; this route has no request body.
+
+Both routes return a JSON object with:
+
+- `comic_url` (string): URL path to the generated comic image.
+- `used_image_provider` (boolean): whether an external image provider was used; v2 uses local art, so this is `false`.
+- `panels` (array): panels, each with `title`, `caption`, and `dialogue` strings.
+- `sensitive` (boolean): whether the story is sensitive.
+
+The story route returns `404 Not Found` with `{"detail":"Story not found"}` when `story_id` does not identify a saved story.

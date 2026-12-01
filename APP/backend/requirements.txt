@@ -3,4 +3,7 @@ uvicorn>=0.29
 feedparser>=6.0
 APScheduler>=3.10
 tzlocal<3
+scikit-learn
+pandas
+joblib
 -r ../../PanelPulse_ComicGenerator/requirements.txt

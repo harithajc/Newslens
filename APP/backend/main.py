@@ -66,6 +66,7 @@ class V2ComicResponse(ComicResponse):
 
 # ---- App setup ----
 OUTPUT_DIR = COMIC_ROOT / "output"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 REFRESH_MINUTES = 30
 generator = ComicGenerator(output_dir=OUTPUT_DIR)
 scheduler = BackgroundScheduler()

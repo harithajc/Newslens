@@ -33,7 +33,7 @@ People spend hours on news but still miss what matters.
 
 ## PanelPulse (Comic Feature)
 
-PanelPulse uses the story's headline and summary for the comic text. The first panel uses the headline and the second uses the first summary sentence; panels 3 and 4 use fixed template text. When a second summary sentence is available, panel 3 can use it as context. A Hugging Face provider can generate panel art, with a local Pillow fallback when it is unavailable.
+PanelPulse comic text comes from the story's headline and summary, with fallback lines when text is missing. Its art is rendered from a local scene pack with Pillow. Comics are hidden for sensitive stories.
 
 ![Sample comic](PanelPulse_ComicGenerator/Images/sample-image.png)
 
@@ -60,6 +60,9 @@ Rules for comics: use only the headline and short summary, add text in code (not
   - `frontend/` (planned): the screens users see
 - `PanelPulse_ComicGenerator/`: the comic feature
   - `Images/`: sample comics
+- `PanelPulse_v2/`: rule-based comic generator, with `scene_art/`, `sensitive_words.py`, and `learning_steps/`
+- `docs/`: API contract
+- `.github/`: GitHub configuration
 
 ## Status
 
@@ -69,7 +72,7 @@ Rules for comics: use only the headline and short summary, add text in code (not
 - [x] Scheduled refresh every 30 minutes
 - [x] Backend API (`/api/stories`, `/api/refresh`, and comic endpoints)
 - [x] Automated comic generation from stored stories
-- [ ] Labeled dataset
+- [x] AI-labeled dataset (human check pending)
 - [ ] Importance model
 - [ ] Frontend app
 - [ ] Pilot survey and user testing
@@ -95,6 +98,7 @@ Put any Hugging Face key in a `.env` file that is never committed. On Mac or Lin
 ## AI Use
 
 GitHub Copilot helped write code. All code was run, tested and reviewed by the team, and comics are labeled AI-assisted.
+The dataset labels were produced by an AI assistant following written rules. A human-labeled sample will be used to check them.
 
 ## Limitations
 
