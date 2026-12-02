@@ -6,3 +6,7 @@ output/
 *.csv
 !APP/ml/labeled_ai_batch*.csv
 !APP/ml/labeled_data.csv
+# Environment secrets & generated cache
+.env
+.env.*
+PanelPulse_v2/generated_cache/
