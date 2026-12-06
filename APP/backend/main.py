@@ -1,6 +1,10 @@
 """NewsLens API for generating PanelPulse comics."""
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
+import shutil
 import sys
 from pathlib import Path
 from threading import Lock
@@ -37,6 +41,7 @@ if str(V2_ROOT) not in sys.path:
     sys.path.insert(0, str(V2_ROOT))
 
 import comic as comic_v2  # noqa: E402
+import cf_comic_generator as comic_v2_cf  # noqa: E402
 
 
 # ---- Request and response shapes ----
@@ -67,10 +72,18 @@ class V2ComicResponse(ComicResponse):
 # ---- App setup ----
 OUTPUT_DIR = COMIC_ROOT / "output"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+V2_CACHE_ROOT = V2_ROOT / "generated_cache"
+V2_GENERATOR_CACHE_ROOT = V2_ROOT / "cache"
+V2_COMIC_CACHE_DIR = V2_CACHE_ROOT / "comics"
+V2_COMIC_METADATA_DIR = V2_CACHE_ROOT / "comic_metadata"
+V2_COMIC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+V2_COMIC_METADATA_DIR.mkdir(parents=True, exist_ok=True)
 REFRESH_MINUTES = 30
 generator = ComicGenerator(output_dir=OUTPUT_DIR)
 scheduler = BackgroundScheduler()
 v2_lock = Lock()  # comic.py uses one shared pen, so draw one comic at a time
+story_comic_cache_lock = Lock()
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="NewsLens API", version="0.1.0")
 
@@ -87,6 +100,11 @@ app.add_middleware(
 )
 
 app.mount("/comics", StaticFiles(directory=OUTPUT_DIR), name="comics")
+app.mount(
+    "/cached-comics",
+    StaticFiles(directory=V2_COMIC_CACHE_DIR),
+    name="cached-comics",
+)
 
 
 # ---- News refresh (manual and every 30 minutes) ----
@@ -247,13 +265,126 @@ def create_comic_v2(request: ComicRequest) -> V2ComicResponse:
 
 
 @app.post("/api/v2/stories/{story_id}/comic", response_model=V2ComicResponse, status_code=201)
-def create_story_comic_v2(story_id: str) -> V2ComicResponse:
-    """Create a v2 comic from a saved news story."""
+def create_story_comic_v2(
+    story_id: str, force_refresh: bool = False
+) -> V2ComicResponse:
+    """Return a cached comic or generate one from a saved news story."""
     story = get_story_by_id(story_id)
     if story is None:
         raise HTTPException(status_code=404, detail="Story not found")
-    return make_comic_v2(
-        story.get("title", ""),
-        story.get("summary", ""),
-        story.get("link", ""),
+    title = story.get("title", "")
+    summary = story.get("summary", "")
+    source_url = story.get("link", "")
+    story_hash = hashlib.sha256(story_id.encode("utf-8")).hexdigest()
+    image_path = V2_COMIC_CACHE_DIR / f"{story_hash}.png"
+    metadata_path = V2_COMIC_METADATA_DIR / f"{story_hash}.json"
+    comic_url = f"/cached-comics/{image_path.name}"
+
+    with story_comic_cache_lock:
+        if not force_refresh:
+            cached = _load_cached_story_comic(image_path, metadata_path, comic_url)
+            if cached is not None:
+                return cached
+
+        try:
+            result = comic_v2_cf.generate_cf_comic(
+                story_id,
+                title,
+                summary,
+                source_url,
+                cache_dir=V2_GENERATOR_CACHE_ROOT,
+                force_refresh=force_refresh,
+            )
+            result.image.save(image_path, format="PNG")
+            response = V2ComicResponse(
+                comic_url=comic_url,
+                used_image_provider=result.used_image_provider,
+                panels=[
+                    PanelResponse(
+                        title=panel_title,
+                        caption=panel.caption or "",
+                        dialogue=panel.dialogue,
+                    )
+                    for panel_title, panel in zip(
+                        ("HOOK", "CORE FACT", "KEY IMPACT", "CLOSER"),
+                        result.panels,
+                    )
+                ],
+                sensitive=comic_v2.is_sensitive(title, summary),
+            )
+            _save_story_comic_metadata(metadata_path, response)
+            return response
+        except Exception:
+            logger.exception(
+                "Cloudflare comic generation failed for story %s; using local renderer",
+                story_id,
+            )
+
+        fallback = make_comic_v2(title, summary, source_url)
+        try:
+            fallback_path = OUTPUT_DIR / Path(fallback.comic_url).name
+            shutil.copyfile(fallback_path, image_path)
+            cached_fallback = V2ComicResponse(
+                comic_url=comic_url,
+                used_image_provider=fallback.used_image_provider,
+                panels=fallback.panels,
+                sensitive=fallback.sensitive,
+            )
+            _save_story_comic_metadata(metadata_path, cached_fallback)
+            return cached_fallback
+        except OSError:
+            logger.exception("Could not cache local comic for story %s", story_id)
+            return fallback
+
+
+def _load_cached_story_comic(
+    image_path: Path, metadata_path: Path, comic_url: str
+) -> Optional[V2ComicResponse]:
+    if not image_path.is_file() or not metadata_path.is_file():
+        return None
+    try:
+        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+        raw_panels = payload["panels"]
+        if not isinstance(raw_panels, list) or not all(
+            isinstance(panel, dict)
+            and all(
+                isinstance(panel.get(field), str)
+                for field in ("title", "caption", "dialogue")
+            )
+            for panel in raw_panels
+        ):
+            raise ValueError("Cached comic panel metadata is invalid")
+        return V2ComicResponse(
+            comic_url=comic_url,
+            used_image_provider=bool(payload["used_image_provider"]),
+            panels=[PanelResponse(**panel) for panel in raw_panels],
+            sensitive=bool(payload["sensitive"]),
+        )
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        logger.warning(
+            "Ignoring invalid cached comic metadata %s: %s",
+            metadata_path,
+            error,
+        )
+        return None
+
+
+def _save_story_comic_metadata(
+    metadata_path: Path, response: V2ComicResponse
+) -> None:
+    payload = {
+        "used_image_provider": response.used_image_provider,
+        "sensitive": response.sensitive,
+        "panels": [
+            {
+                "title": panel.title,
+                "caption": panel.caption,
+                "dialogue": panel.dialogue,
+            }
+            for panel in response.panels
+        ],
+    }
+    metadata_path.write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
     )

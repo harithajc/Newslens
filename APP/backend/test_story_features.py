@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from PIL import Image
+
 from APP.backend import database
 from APP.backend import fetch_news, main
 from APP.backend.story_text import clean_story_text, is_comic_available
@@ -205,6 +207,86 @@ class StoryFeatureTests(unittest.TestCase):
                 self.assertEqual(story["summary"], "A summary")
             finally:
                 database.DATABASE_PATH = original_path
+
+    def test_story_comic_cache_is_served_and_force_refresh_regenerates(self):
+        story = {
+            "id": "story-cache",
+            "title": "City opens a new public library",
+            "summary": "The library opens on Monday.",
+            "link": "https://example.com/library",
+        }
+        panels = [
+            SimpleNamespace(dialogue=f"Story panel {index}?", caption=f"STORY PANEL {index}")
+            for index in range(1, 5)
+        ]
+        result = SimpleNamespace(
+            image=Image.new("RGB", (32, 32), "#F9D95C"),
+            used_image_provider=True,
+            panels=panels,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_root = Path(temp_dir)
+            comic_cache = cache_root / "comics"
+            metadata_cache = cache_root / "metadata"
+            comic_cache.mkdir()
+            metadata_cache.mkdir()
+            with patch.object(main, "V2_COMIC_CACHE_DIR", comic_cache), patch.object(
+                main, "V2_COMIC_METADATA_DIR", metadata_cache
+            ), patch.object(main, "get_story_by_id", return_value=story), patch.object(
+                main.comic_v2_cf,
+                "generate_cf_comic",
+                return_value=result,
+            ) as generate:
+                first = main.create_story_comic_v2("story-cache")
+                cached = main.create_story_comic_v2("story-cache")
+                refreshed = main.create_story_comic_v2(
+                    "story-cache",
+                    force_refresh=True,
+                )
+
+            self.assertEqual(first.comic_url, cached.comic_url)
+            self.assertEqual(first.comic_url, refreshed.comic_url)
+            self.assertTrue(first.comic_url.startswith("/cached-comics/"))
+            self.assertTrue(first.used_image_provider)
+            self.assertEqual(generate.call_count, 2)
+            self.assertFalse(generate.call_args_list[0].kwargs["force_refresh"])
+            self.assertTrue(generate.call_args_list[1].kwargs["force_refresh"])
+
+    def test_story_comic_generation_exception_falls_back_to_local_v2(self):
+        story = {
+            "id": "story-fallback",
+            "title": "City opens a new public library",
+            "summary": "The library opens on Monday.",
+            "link": "",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_root = Path(temp_dir) / "cache"
+            comic_cache = cache_root / "comics"
+            metadata_cache = cache_root / "metadata"
+            comic_cache.mkdir(parents=True)
+            metadata_cache.mkdir(parents=True)
+            output_dir = Path(temp_dir) / "output"
+            output_dir.mkdir()
+            with patch.object(main, "V2_CACHE_ROOT", cache_root), patch.object(
+                main, "V2_COMIC_CACHE_DIR", comic_cache
+            ), patch.object(main, "V2_COMIC_METADATA_DIR", metadata_cache), patch.object(
+                main, "OUTPUT_DIR", output_dir
+            ), patch.object(main, "get_story_by_id", return_value=story), patch.object(
+                main.comic_v2_cf,
+                "generate_cf_comic",
+                side_effect=RuntimeError("provider unavailable"),
+            ), patch.object(
+                main.comic_v2,
+                "make_comic",
+                return_value=Image.new("RGB", (32, 32), "#F9D95C"),
+            ):
+                first = main.create_story_comic_v2("story-fallback")
+                cached = main.create_story_comic_v2("story-fallback")
+
+            self.assertFalse(first.used_image_provider)
+            self.assertEqual(first.comic_url, cached.comic_url)
+            self.assertTrue((comic_cache / Path(first.comic_url).name).is_file())
 
 
 if __name__ == "__main__":

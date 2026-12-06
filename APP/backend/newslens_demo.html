@@ -254,10 +254,12 @@ async function getLatest() {
 }
 
 async function makeStoryComic(story, btn, slot) {
+  const forceRefresh = btn.textContent === "Make it again";
   btn.disabled = true; btn.textContent = "Making comic…";
   slot.textContent = "Making your comic. This takes a few seconds.";
   try {
-    const d = await api("/api/v2/stories/" + encodeURIComponent(story.id) + "/comic", { method: "POST" });
+    const refresh = forceRefresh ? "?force_refresh=true" : "";
+    const d = await api("/api/v2/stories/" + encodeURIComponent(story.id) + "/comic" + refresh, { method: "POST" });
     showComic(slot, d, "Four-panel comic about: " + story.title);
     btn.textContent = "Make it again";
   } catch (e) {

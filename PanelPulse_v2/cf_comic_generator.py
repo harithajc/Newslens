@@ -18,12 +18,12 @@ from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 
 ROOT = Path(__file__).resolve().parent
 SCENE_ART_DIR = ROOT / "scene_art"
-CACHE_DIR = ROOT / "generated_cache"
+CACHE_DIR = ROOT / "cache"
 API_URL = (
     "https://api.cloudflare.com/client/v4/accounts/"
     "{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
@@ -38,12 +38,9 @@ CANVAS_SIZE = (
     MARGIN * 2 + PANEL_SIZE[1] * 2 + GUTTER + HEADER_HEIGHT,
 )
 MASCOT_SCENES = ("newspaper", "magnifier", "newspaper_calm", "closing_calm")
-MASCOT_CROP_RIGHT = {
-    "newspaper": 0.55,
-    "magnifier": 0.53,
-    "newspaper_calm": 0.68,
-    "closing_calm": 0.67,
-}
+POSE_PATTERN = "pose_*.png"
+MASCOT_CROP_RIGHT = 0.52
+BACKGROUND_SLOTS = (0, 1, 1, 0)
 MASCOT_SIZE = (320, 390)
 MASCOT_MOUTH = (235, 195)
 
@@ -53,11 +50,29 @@ TOPIC_SCENES = {
     "school": ("school", ("school", "college", "student", "university", "exam")),
     "law": ("law", ("court", "judge", "verdict", "ruling", "law")),
     "sports": ("sports", ("cricket", "match", "tournament", "goal", "medal")),
+    "battery": ("battery", ("battery", "charging", "electric car", "electric vehicle", "ev")),
     "money": ("money", ("price", "rupee", "inflation", "economy", "tax", "debt")),
     "transport": ("transport", ("flight", "train", "metro", "airport", "traffic")),
     "warning": ("warning", ("accident", "crash", "fire", "blast", "earthquake")),
 }
 SCENE_EXTENSIONS = (".jpeg", ".jpg", ".png", ".webp")
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+ICON_EXTENSIONS = IMAGE_EXTENSIONS + (".svg",)
+KNOWN_MASCOT_NAMES = {
+    "checkmark",
+    "closing_calm",
+    "health",
+    "law",
+    "magnifier",
+    "money",
+    "newspaper",
+    "newspaper_calm",
+    "school",
+    "sports",
+    "transport",
+    "warning",
+    "weather",
+}
 COLORS = {
     "ink": "#202833",
     "cream": "#FFF9E9",
@@ -82,6 +97,15 @@ class ComicResult:
     used_image_provider: bool
     panels: tuple[Panel, ...]
     banner_title: str
+
+
+@dataclass(frozen=True)
+class SceneArtAssets:
+    mascot_poses: tuple[Path, ...]
+    backgrounds: tuple[Path, ...]
+    topic_icons: tuple[Path, ...]
+    ui_badges: tuple[Path, ...]
+    fonts: tuple[Path, ...]
 
 
 class CloudflareComicGenerator:
@@ -113,6 +137,7 @@ class CloudflareComicGenerator:
         headline: str,
         summary: str = "",
         source_url: str = "",
+        force_refresh: bool = False,
     ) -> ComicResult:
         if not story_id.strip():
             raise ValueError("story_id must not be empty")
@@ -121,37 +146,86 @@ class CloudflareComicGenerator:
             raise ValueError("headline must not be empty")
 
         clean_summary = _clean_text(summary)
-        panels = _build_panels(clean_headline, clean_summary)
-        banner_title = _banner_title(clean_headline)
         story_key = hashlib.sha256(story_id.encode("utf-8")).hexdigest()
+        panels = _build_panels(clean_headline, clean_summary)
+        assets = _discover_scene_art_assets(self.scene_art_dir)
+        generated_copy = None
+        if not force_refresh:
+            generated_copy = self._cached_story_copy(
+                story_key,
+                clean_headline,
+                clean_summary,
+            )
+        if generated_copy is None:
+            generated_copy = _generate_story_copy(
+                clean_headline,
+                clean_summary,
+                self.account_id,
+                self.api_token,
+            )
+            if generated_copy is not None:
+                self._save_story_copy(story_key, generated_copy)
+        generated_banner = None
+        if generated_copy is not None:
+            dialogues, captions, generated_banner = generated_copy
+            panels = [
+                Panel(
+                    dialogue=dialogues[index],
+                    prompt=panel.prompt,
+                    caption=captions.get(index, panel.caption),
+                )
+                for index, panel in enumerate(panels)
+            ]
+        banner_title = generated_banner or _banner_title(clean_headline)
         backgrounds = []
         used_provider = False
-        mascots = self._load_mascot_cutouts()
+        mascots = self._load_mascot_cutouts(
+            force_refresh=force_refresh,
+            headline=clean_headline,
+            summary=clean_summary,
+            assets=assets,
+        )
+        scene_images = {}
 
         for index, panel in enumerate(panels):
-            background = self._cached_image(story_key, index)
+            slot = BACKGROUND_SLOTS[index]
+            background = scene_images.get(slot)
             if background is None:
-                background = self._cloudflare_image(panel.prompt)
-                if background is not None:
-                    self._save_cached_image(story_key, index, background)
-                    used_provider = True
-                else:
-                    background = _draw_local_background(
-                        index,
-                        clean_headline,
-                        clean_summary,
-                    )
+                background = (
+                    None if force_refresh else self._cached_image(story_key, slot)
+                )
+                if background is None:
+                    background = self._cloudflare_image(panel.prompt)
+                    if background is not None:
+                        self._save_cached_image(story_key, slot, background)
+                        used_provider = True
+                    else:
+                        background = _draw_local_background(
+                            index,
+                            self.scene_art_dir,
+                            assets,
+                        )
+                scene_images[slot] = background
             backgrounds.append(background)
 
         return ComicResult(
-            image=_compose(backgrounds, mascots, panels, banner_title, source_url),
+            image=_compose(
+                backgrounds,
+                mascots,
+                panels,
+                banner_title,
+                source_url,
+                clean_headline,
+                clean_summary,
+                assets,
+            ),
             used_image_provider=used_provider,
             panels=tuple(panels),
             banner_title=banner_title,
         )
 
     def _cached_image(self, story_key: str, panel_index: int) -> Optional[Image.Image]:
-        path = self.cache_dir / story_key / f"background_{panel_index + 1}.png"
+        path = self._background_cache_path(story_key, panel_index)
         if not path.is_file():
             return None
         try:
@@ -221,35 +295,259 @@ class CloudflareComicGenerator:
             return None
 
     def _save_cached_image(self, story_key: str, panel_index: int, image: Image.Image) -> None:
+        path = self._background_cache_path(story_key, panel_index)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        image.save(path, format="PNG")
+
+    def _background_cache_path(self, story_key: str, panel_index: int) -> Path:
+        if panel_index not in (0, 1):
+            raise ValueError(f"Unknown background slot: {panel_index}")
+        folder = self.cache_dir / story_key / "backgrounds"
+        scene = "a" if panel_index == 0 else "b"
+        return folder / f"flux_{scene}.png"
+
+    def _cached_story_copy(
+        self, story_key: str, headline: str, summary: str
+    ) -> Optional[tuple[list[str], dict[int, str], Optional[str]]]:
+        path = self.cache_dir / story_key / "story_copy.json"
+        if not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            story_copy = _normalize_story_copy(payload, headline, summary)
+            if story_copy is not None:
+                return story_copy
+            print(f"Ignoring invalid cached story copy: {path}")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"Could not read cached story copy {path}: {error}")
+        return None
+
+    def _save_story_copy(
+        self,
+        story_key: str,
+        story_copy: tuple[list[str], dict[int, str], Optional[str]],
+    ) -> None:
+        panels, captions, banner = story_copy
         folder = self.cache_dir / story_key
         folder.mkdir(parents=True, exist_ok=True)
-        image.save(folder / f"background_{panel_index + 1}.png", format="PNG")
+        (folder / "story_copy.json").write_text(
+            json.dumps(
+                {
+                    "panels": panels,
+                    "banner": banner,
+                    "captions": [captions[1], captions[3]],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
 
-    def _load_mascot_cutouts(self) -> list[Image.Image]:
+    def _load_mascot_cutouts(
+        self,
+        force_refresh: bool = False,
+        headline: str = "",
+        summary: str = "",
+        assets: Optional[SceneArtAssets] = None,
+    ) -> list[Image.Image]:
         cutout_dir = self.cache_dir / "mascot_cutouts"
         cutouts = []
-        for scene in MASCOT_SCENES:
-            cache_path = cutout_dir / f"{scene}.png"
+        assets = assets or _discover_scene_art_assets(self.scene_art_dir)
+        source_paths = _mascot_source_paths(
+            self.scene_art_dir,
+            headline,
+            summary,
+            assets,
+        )
+        for panel_index in range(4):
+            source_path = source_paths[panel_index % len(source_paths)]
+            relative_path = source_path.relative_to(self.scene_art_dir).as_posix()
+            source_key = hashlib.sha256(relative_path.encode("utf-8")).hexdigest()[:12]
+            cache_path = cutout_dir / f"{source_path.stem}_{source_key}_artwork_clean.png"
             cutout = None
-            if cache_path.is_file():
+            if cache_path.is_file() and not force_refresh:
                 try:
                     with Image.open(cache_path) as cached:
                         cutout = cached.convert("RGBA")
                 except OSError:
                     cutout = None
             if cutout is None or cutout.getchannel("A").getbbox() is None:
-                source_path = _scene_path(self.scene_art_dir, scene)
-                if source_path is not None:
-                    try:
-                        cutout = _extract_mascot_cutout(source_path, scene)
-                    except OSError:
-                        cutout = None
-                if cutout is None or cutout.getchannel("A").getbbox() is None:
-                    cutout = _draw_local_robot()
+                cutout = _extract_mascot_cutout(source_path)
                 cutout_dir.mkdir(parents=True, exist_ok=True)
                 cutout.save(cache_path, format="PNG")
             cutouts.append(cutout)
         return cutouts
+
+
+def _discover_scene_art_assets(scene_art_dir: Path) -> SceneArtAssets:
+    if not scene_art_dir.is_dir():
+        return SceneArtAssets((), (), (), (), ())
+
+    files = sorted(
+        (path for path in scene_art_dir.rglob("*") if path.is_file()),
+        key=lambda path: path.as_posix().casefold(),
+    )
+    mascot_poses = []
+    backgrounds = []
+    topic_icons = []
+    ui_badges = []
+    fonts = []
+
+    for path in files:
+        relative = path.relative_to(scene_art_dir)
+        parts = tuple(part.casefold() for part in relative.parts)
+        stem = path.stem.casefold()
+        extension = path.suffix.casefold()
+        is_image = extension in IMAGE_EXTENSIONS
+        is_mascot = (
+            stem in KNOWN_MASCOT_NAMES
+            or stem.startswith("pose_")
+            or (len(parts) == 1 and is_image)
+            or any(
+                marker in part
+                for part in parts[:-1]
+                for marker in ("robot", "mascot", "character", "pose")
+            )
+            or any(marker in stem for marker in ("robot", "mascot", "pose"))
+        )
+        is_background = (
+            "kenny_bg" in parts
+            or any(
+                marker in part
+                for part in parts[:-1]
+                for marker in ("background", "scenery", "scene", "layer")
+            )
+            or stem.startswith(("background", "cloudlayer", "groundlayer"))
+        )
+        if is_image and is_mascot:
+            mascot_poses.append(path)
+        if is_image and is_background:
+            backgrounds.append(path)
+
+        if extension == ".ttf" and "kenney future" in path.name.casefold():
+            fonts.append(path)
+        if (
+            "kenny_ui" in parts
+            and extension == ".png"
+            and stem
+            in {
+                "button_rectangle_depth_gloss",
+                "button_round_depth_gloss",
+                "star",
+            }
+        ):
+            ui_badges.append(path)
+
+        if (
+            extension in ICON_EXTENSIONS
+            and not is_mascot
+            and not is_background
+            and stem
+            not in {
+                "button_rectangle_depth_gloss",
+                "button_round_depth_gloss",
+                "star",
+            }
+        ):
+            topic_icons.append(path)
+
+    backgrounds.sort(key=_background_asset_sort_key)
+    ui_badges.sort(key=_ui_badge_sort_key)
+    fonts.sort(
+        key=lambda path: (
+            "narrow" not in path.name.casefold(),
+            path.name.casefold(),
+        )
+    )
+    return SceneArtAssets(
+        tuple(mascot_poses),
+        tuple(backgrounds),
+        tuple(topic_icons),
+        tuple(ui_badges),
+        tuple(fonts),
+    )
+
+
+def _background_asset_sort_key(path: Path) -> tuple[int, str]:
+    parts = tuple(part.casefold() for part in path.parts)
+    if "retina" in parts:
+        resolution_priority = 0
+    elif "default" in parts:
+        resolution_priority = 2
+    else:
+        resolution_priority = 1
+    return resolution_priority, path.as_posix().casefold()
+
+
+def _ui_badge_sort_key(path: Path) -> tuple[int, int, str]:
+    parts = tuple(part.casefold() for part in path.parts)
+    color_priority = 0 if "yellow" in parts else 1
+    scale_priority = 0 if "double" in parts else 1
+    return color_priority, scale_priority, path.as_posix().casefold()
+
+
+def _mascot_source_paths(
+    scene_art_dir: Path,
+    headline: str = "",
+    summary: str = "",
+    assets: Optional[SceneArtAssets] = None,
+) -> list[Path]:
+    assets = assets or _discover_scene_art_assets(scene_art_dir)
+    pose_paths = list(assets.mascot_poses)
+    if not pose_paths:
+        raise FileNotFoundError(
+            f"No robot mascot artwork found recursively under {scene_art_dir}"
+        )
+
+    named_poses = {
+        path.stem.casefold(): path
+        for path in pose_paths
+    }
+    if any(path.stem.casefold().startswith("pose_") for path in pose_paths):
+        generic_poses = sorted(
+            (
+                path
+                for path in pose_paths
+                if path.stem.casefold().startswith("pose_")
+            ),
+            key=lambda path: path.as_posix().casefold(),
+        )
+        return [generic_poses[index % len(generic_poses)] for index in range(4)]
+
+    topic = _topic_scene(f"{headline} {summary}")
+    panel_preferences = (
+        ("newspaper",),
+        ("magnifier",),
+        (topic, "checkmark", "health"),
+        ("closing_calm",),
+    )
+    selected = []
+    for panel_index, preferred_names in enumerate(panel_preferences):
+        source = next(
+            (named_poses[name] for name in preferred_names if name in named_poses),
+            None,
+        )
+        if source is None:
+            later_names = {
+                name
+                for later_preferences in panel_preferences[panel_index + 1 :]
+                for name in later_preferences
+            }
+            source = next(
+                (
+                    path
+                    for path in pose_paths
+                    if path not in selected
+                    and path.stem.casefold() not in later_names
+                ),
+                None,
+            )
+        if source is None:
+            source = next(
+                (path for path in pose_paths if path not in selected),
+                pose_paths[len(selected) % len(pose_paths)],
+            )
+        selected.append(source)
+    return selected
 
 
 def _clean_text(value: str) -> str:
@@ -272,14 +570,6 @@ def _topic_scene(text: str) -> str:
     return best_scene
 
 
-def _scene_path(scene_art_dir: Path, scene: str) -> Optional[Path]:
-    for extension in SCENE_EXTENSIONS:
-        candidate = scene_art_dir / f"{scene}{extension}"
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 def _remove_corner_background(image: Image.Image, threshold: int = 48) -> Image.Image:
     image = image.convert("RGBA")
     width, height = image.size
@@ -295,87 +585,355 @@ def _remove_corner_background(image: Image.Image, threshold: int = 48) -> Image.
     return image
 
 
-def _extract_mascot_cutout(source_path: Path, scene: str) -> Image.Image:
+def _extract_mascot_cutout(source_path: Path) -> Image.Image:
     with Image.open(source_path) as source:
-        image = _remove_corner_background(source)
-    right = int(image.width * MASCOT_CROP_RIGHT[scene])
-    cropped = image.crop((0, 0, right, image.height))
-    bounds = cropped.getchannel("A").getbbox()
+        right = int(source.width * MASCOT_CROP_RIGHT)
+        cropped = source.crop((0, 0, right, source.height))
+        image = _remove_corner_background(cropped)
+    alpha = image.getchannel("A")
+    alpha = alpha.filter(ImageFilter.MinFilter(3)).filter(
+        ImageFilter.GaussianBlur(radius=0.4)
+    )
+    image.putalpha(alpha)
+    bounds = image.getchannel("A").getbbox()
     if bounds is None:
-        return _draw_local_robot()
-    return cropped.crop(bounds)
+        raise ValueError(f"No mascot artwork remains after cropping {source_path}")
+    return image.crop(bounds)
 
 
 def _build_panels(headline: str, summary: str) -> list[Panel]:
-    sentences = [
+    summary_sentences = [
         sentence.strip()
         for sentence in re.split(r"(?<=[.!?])\s+", summary)
-        if sentence.strip()
-        and sentence.casefold() != headline.casefold()
-        and sentence[-1] in ".!?"
-        and 6 <= len(sentence.split()) <= 10
+        if sentence.strip() and sentence.casefold() != headline.casefold()
     ]
-    key_fact = (
-        sentences[0]
-        if sentences
-        else "The report explains the latest development clearly."
+    hook = _short_story_line(headline)
+    core_fact = _short_story_line(
+        summary_sentences[0] if summary_sentences else headline
     )
-    context = (
-        sentences[1]
-        if len(sentences) > 1
-        else "The article gives readers more useful context."
+    later_sentences = summary_sentences[1:]
+    metric_sentence = next(
+        (sentence for sentence in later_sentences if _has_metric_or_impact(sentence)),
+        None,
     )
-    topic = _topic_scene(f"{headline} {summary}")
-    props = {
-        "health": "a small first-aid kit with a simple red cross",
-        "weather": "a rounded rain cloud and a few bright raindrops",
-        "school": "a neat stack of colorful books and a pencil",
-        "law": "a simple balanced set of scales",
-        "sports": "a cricket ball beside a plain wooden bat",
-        "money": "a small stack of shiny coins beside a coin jar",
-        "warning": "a small yellow caution cone",
-        "transport": "a clean, simple city bus",
-        "magnifier": "a rolled newspaper and a magnifying glass",
-    }
-    panel_scenes = (
-        "a sunny neighborhood street",
-        "a bright city corner",
-        "a warm, uncluttered studio backdrop",
-        "a cheerful sidewalk beside simple buildings",
-    )
-    prop = props[topic]
-    dialogues = (
-        "Here's the latest development in today's news.",
-        key_fact,
-        context,
-        "Readers can explore the full story at the source.",
-    )
+    if metric_sentence is None:
+        metric_sentence = next(
+            iter(later_sentences),
+            summary_sentences[0] if summary_sentences else headline,
+        )
+    key_impact = _short_story_line(metric_sentence)
+    closer = _closer_question(headline)
+    story_lines = (hook, core_fact, key_impact, closer)
     return [
         Panel(
-            dialogue=dialogues[index],
+            dialogue=story_lines[index],
             prompt=(
-                "2D flat vector webcomic background, bright sky-blue sky with "
-                "soft stylized city buildings and yellow sidewalk (or warm "
-                "sunny-yellow studio backdrop), thick clean black ink outlines, "
-                "cel-shaded vibrant colors, "
-                f"{panel_scenes[index]}, {prop} positioned on the lower-right "
-                "side of the panel; keep the left half open and uncluttered for "
-                "the mascot; strictly no robots, no characters, no people, "
-                "no faces, no text, no words, no letters, no speech bubbles, "
-                "no captions, no borders"
+                "clean 2D cel-shaded comic background, no text, no letters, "
+                "no words, no signs, no watermarks, wide shot with open space "
+                "on the left; "
+                + (
+                    "bright sky-blue city street, a clear sidewalk along the "
+                    "lower third, distant simple buildings only, an empty "
+                    "bottom-right corner, architecture only, zero characters, "
+                    "zero robots, zero people, zero faces, zero mascots"
+                )
+                if index in (0, 3)
+                else (
+                    "clean modern studio with a solid sunny-yellow "
+                    "background #F9D95C, no street, no buildings, no props, "
+                    "no objects, zero characters, zero robots, zero people, "
+                    "zero faces, zero mascots"
+                )
+            )
+            + "; no speech bubbles, no captions, no borders",
+            caption=(
+                _story_caption(
+                    f"{key_impact if index == 3 else story_lines[index]} "
+                    f"{headline} {summary}"
+                )
+                if index in (1, 3)
+                else None
             ),
-            caption="KEY FACT" if index == 1 else "READ MORE" if index == 3 else None,
         )
         for index in range(4)
     ]
 
 
+def _has_metric_or_impact(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b\d[\d,.]*\s?(?:%|percent|minutes?|hours?|days?|weeks?|months?|years?)\b"
+            r"|\b(?:impact|affects?|improves?|reduces?|increases?|cuts?|saves?|"
+            r"reaches?|reached|rises?|falls?|fell|growth|decline|results?)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _closer_question(headline: str) -> str:
+    ignored = {
+        "a", "after", "an", "and", "are", "as", "at", "be", "been", "before",
+        "but", "by", "can", "could", "for", "from", "has", "have", "in", "into",
+        "is", "it", "may", "might", "of", "on", "or", "should", "the", "their",
+        "to", "was", "were", "will", "with",
+    }
+    words = [
+        word.strip(".,:;!?()[]{}\"'")
+        for word in headline.split()
+    ]
+    topic_words = [word for word in words if word and word.casefold() not in ignored]
+    topic = " ".join(topic_words[-3:]) or headline
+    return f"What does {topic} mean for you?"
+
+
+def _is_complete_question(text: str) -> bool:
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'-]*", text)
+    return (
+        len(words) >= 4
+        and text.rstrip().endswith("?")
+        and words[0].casefold()
+        in {"can", "could", "did", "do", "does", "how", "is", "are", "what", "when", "where", "who", "why", "will", "would"}
+    )
+
+
+def _short_story_line(text: str) -> str:
+    line = text.strip().rstrip(".!?")
+    if len(line.split()) < 6:
+        line = f"The story reports: {line}"
+    return line.rstrip(".,;:!?") + "."
+
+
+def _story_caption(line: str) -> str:
+    ignored = {
+        "a", "an", "and", "are", "as", "at", "for", "from", "in", "is",
+        "could", "does", "how", "mean", "new", "of", "on", "or", "the",
+        "to", "was", "were", "what", "with", "would", "you", "your",
+    }
+    words = re.findall(r"[A-Za-z0-9%'-]+", line)
+    selected = [word for word in words if word.casefold() not in ignored][:4]
+    for word in words:
+        if len(selected) >= 3:
+            break
+        if word.casefold() not in {item.casefold() for item in selected}:
+            selected.append(word)
+    return " ".join(selected).upper()
+
+
+def _generate_story_copy(
+    headline: str,
+    summary: str,
+    account_id: Optional[str],
+    api_token: Optional[str],
+) -> Optional[tuple[list[str], dict[int, str], Optional[str]]]:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key and not (account_id and api_token):
+        return None
+
+    prompt = (
+        "Write a four-panel news comic arc: panel 1 is a headline hook; panel "
+        "2 states the core development; panel 3 gives a key number, timeline, "
+        "or impact; panel 4 gives a concrete next-step milestone or asks a "
+        "direct, thought-provoking question grounded in the story. Keep every "
+        "panel a complete sentence of 6 to 10 words. Add two short uppercase "
+        "takeaway captions "
+        "for panels 2 and 4. Use only facts stated in the title and summary. "
+        "Return raw JSON only, with exactly these keys: panels (a list of four "
+        "strings), banner (a string), and captions (a list of two strings). "
+        "Do not use markdown fences or add commentary. Title: "
+        f"{headline}\nSummary: {summary}"
+    )
+    try:
+        if api_key:
+            response = requests.post(
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                "gemini-2.5-flash:generateContent",
+                params={"key": api_key},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseMimeType": "application/json"},
+                },
+                timeout=30,
+            )
+            response.raise_for_status()
+            raw_response = response.json()["candidates"][0]["content"]["parts"][0]["text"]
+        else:
+            response = requests.post(
+                "https://api.cloudflare.com/client/v4/accounts/"
+                f"{account_id}/ai/run/@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+                headers={"Authorization": f"Bearer {api_token}"},
+                json={
+                    "messages": [
+                        {"role": "system", "content": "Return only the requested JSON."},
+                        {"role": "user", "content": prompt},
+                    ]
+                },
+                timeout=30,
+            )
+            response.raise_for_status()
+            result = response.json()["result"]
+            raw_response = result.get("response")
+        payload = _parse_story_json(raw_response)
+        story_copy = _normalize_story_copy(payload, headline, summary)
+        if story_copy is None:
+            raise ValueError("Generated story copy did not match the required format")
+        return story_copy
+    except (
+        requests.RequestException,
+        ValueError,
+        KeyError,
+        TypeError,
+        IndexError,
+    ) as error:
+        print(f"Story-specific copy generation failed; using extracted story facts: {error}")
+        return None
+
+
+def _parse_story_json(raw_response) -> dict:
+    if isinstance(raw_response, dict):
+        return raw_response
+    if not isinstance(raw_response, str):
+        raise TypeError("Story copy response must be a JSON object or string")
+
+    text = re.sub(r"```(?:\s*json)?", "", raw_response, flags=re.IGNORECASE)
+    search_from = 0
+    while True:
+        start = text.find("{", search_from)
+        if start < 0:
+            break
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(text)):
+            character = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+            elif character == '"':
+                in_string = True
+            elif character == "{":
+                depth += 1
+            elif character == "}":
+                depth -= 1
+                if depth == 0:
+                    search_from = index + 1
+                    try:
+                        payload = json.loads(text[start : index + 1])
+                    except json.JSONDecodeError:
+                        break
+                    if isinstance(payload, dict):
+                        return payload
+                    break
+        else:
+            search_from = start + 1
+    raise ValueError("Story copy response contained an incomplete JSON object")
+
+
+def _normalize_story_copy(
+    payload: dict, headline: str, summary: str
+) -> Optional[tuple[list[str], dict[int, str], Optional[str]]]:
+    if not isinstance(payload, dict):
+        return None
+    panels = payload.get("panels", payload.get("dialogues"))
+    if (
+        not isinstance(panels, list)
+        or len(panels) != 4
+        or any(
+            not isinstance(panel, str)
+            or not panel.strip(" \t\r\n.,;:!?")
+            for panel in panels
+        )
+    ):
+        return None
+
+    panels = [_trim_generated_line(panel) for panel in panels]
+    if not _is_complete_question(panels[3]):
+        panels[3] = _closer_question(headline)
+    raw_captions = payload.get("captions")
+    captions = {}
+    story_text = f"{headline} {summary}"
+    for caption_index, panel_index in enumerate((1, 3)):
+        raw_caption = None
+        if (
+            isinstance(raw_captions, list)
+            and len(raw_captions) > caption_index
+            and isinstance(raw_captions[caption_index], str)
+        ):
+            raw_caption = raw_captions[caption_index]
+        captions[panel_index] = _normalize_caption(
+            raw_caption,
+            panels[panel_index],
+            story_text,
+        )
+
+    raw_banner = payload.get("banner")
+    banner = (
+        _complete_short_label(_clean_text(raw_banner), 2, 4)
+        if isinstance(raw_banner, str)
+        else None
+    )
+    return panels, captions, banner
+
+
+def _normalize_caption(
+    caption: Optional[str], panel: str, story_text: str
+) -> str:
+    cleaned_caption = _clean_text(caption or "")
+    normalized_caption = cleaned_caption.strip(" .,:;!?").upper()
+    if normalized_caption.startswith(("READ MORE", "KEY FACT")):
+        cleaned_caption = ""
+    complete_caption = _complete_short_label(cleaned_caption, 2, 4)
+    if complete_caption is not None:
+        return complete_caption.upper()
+    return _story_caption(f"{panel} {story_text}")
+
+
+def _complete_short_label(
+    text: str, minimum_words: int, maximum_words: int
+) -> Optional[str]:
+    words = text.split()
+    if not minimum_words <= len(words) <= maximum_words:
+        return None
+    dangling_words = {
+        "a", "an", "and", "as", "at", "but", "by", "for", "from",
+        "in", "into", "of", "on", "or", "the", "to", "with", "could",
+        "may", "might", "will", "would",
+    }
+    if words[-1].strip(".,;:!?").casefold() in dangling_words:
+        return None
+    return text
+
+
+def _trim_generated_line(text: str) -> str:
+    cleaned = _clean_text(text)
+    sentence = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)[0].strip()
+    if not sentence:
+        return ""
+    ending = sentence[-1]
+    punctuation = ending if ending in ".!?" else "."
+    return sentence.rstrip(".,;:!?") + punctuation
+
+
 def _banner_title(headline: str) -> str:
-    words = [word.strip(".,:;!?()[]{}\"'") for word in headline.split()]
-    words = [word for word in words if word]
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'-]*", headline)
+    while words and words[0].casefold() in {"a", "an", "the"}:
+        words.pop(0)
     title_words = words[:3]
-    if len(title_words) < 3:
-        title_words.extend(("News", "Update")[: 3 - len(title_words)])
+    dangling_words = {
+        "a", "an", "and", "as", "at", "but", "by", "for", "from",
+        "in", "into", "of", "on", "or", "the", "to", "with", "could",
+        "may", "might", "will", "would",
+    }
+    while len(title_words) > 2 and title_words[-1].casefold() in dangling_words:
+        title_words.pop()
+    if len(title_words) == 1:
+        title_words.append("News")
+    if not title_words:
+        title_words = ["News", "Update"]
     return " ".join(title_words).title()
 
 
@@ -413,9 +971,23 @@ def _print_cloudflare_error(response, fallback_message: Optional[str] = None, pa
         )
 
 
-def _font(size: int, bold: bool = False) -> ImageFont.ImageFont:
+def _font(
+    size: int,
+    bold: bool = False,
+    asset_fonts: tuple[Path, ...] = (),
+) -> ImageFont.ImageFont:
+    for path in asset_fonts:
+        try:
+            return ImageFont.truetype(str(path), size)
+        except OSError:
+            continue
     names = (
-        ("arialbd.ttf", "DejaVuSans-Bold.ttf")
+        (
+            "Impact.ttf",
+            "impact.ttf",
+            "DejaVuSansCondensed-Bold.ttf",
+            "arialbd.ttf",
+        )
         if bold
         else ("arial.ttf", "DejaVuSans.ttf")
     )
@@ -436,57 +1008,154 @@ def _wrap_text(
     lines = []
     current = ""
     for word in text.split():
-        pieces = []
-        piece = ""
-        for character in word:
-            candidate_piece = piece + character
-            if piece and draw.textbbox((0, 0), candidate_piece, font=font)[2] > max_width:
-                pieces.append(piece)
-                piece = character
-            else:
-                piece = candidate_piece
-        if piece:
-            pieces.append(piece)
-        for piece in pieces:
-            candidate = f"{current} {piece}".strip()
-            if current and draw.textbbox((0, 0), candidate, font=font)[2] > max_width:
-                lines.append(current)
-                current = piece
-            else:
-                current = candidate
+        candidate = f"{current} {word}".strip()
+        if current and draw.textbbox((0, 0), candidate, font=font)[2] > max_width:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
     if current:
         lines.append(current)
     return lines or [""]
 
 
 def _draw_local_background(
-    panel_index: int, headline: str, summary: str
+    panel_index: int,
+    scene_art_dir: Path = SCENE_ART_DIR,
+    assets: Optional[SceneArtAssets] = None,
 ) -> Image.Image:
-    image = Image.new("RGB", PANEL_SIZE, "#7BC8F6")
-    draw = ImageDraw.Draw(image)
-    ink = COLORS["ink"]
-    draw.ellipse((475, 26, 550, 101), fill="#F9D95C")
-    draw.rectangle((0, 330, PANEL_SIZE[0], PANEL_SIZE[1]), fill="#F9D95C")
-    draw.line((0, 330, PANEL_SIZE[0], 330), fill=ink, width=4)
-    buildings = ((350, 145, 430, 330), (438, 190, 510, 330), (520, 125, 590, 330))
-    for left, top, right, bottom in buildings:
-        draw.rectangle((left, top, right, bottom), fill="#9DD8EC", outline=ink, width=3)
-        for window_y in range(top + 20, bottom - 20, 32):
-            draw.rectangle(
-                (left + 14, window_y, left + 27, window_y + 12),
-                fill="#FFF9E9",
-                outline=ink,
-                width=1,
-            )
-            draw.rectangle(
-                (left + 47, window_y, left + 60, window_y + 12),
-                fill="#FFF9E9",
-                outline=ink,
-                width=1,
-            )
+    assets = assets or _discover_scene_art_assets(scene_art_dir)
+    background_names = (
+        ("backgroundempty", "backgroundcolorgrass")
+        if panel_index in (0, 3)
+        else ("backgroundcolorgrass", "backgroundempty")
+    )
+    full_backgrounds = [
+        path
+        for path in assets.backgrounds
+        if path.parent.name.casefold() == "backgrounds"
+    ]
+    for background_name in background_names:
+        source = next(
+            (
+                path
+                for path in full_backgrounds
+                if path.stem.casefold() == background_name
+            ),
+            None,
+        )
+        if source is not None:
+            try:
+                with Image.open(source) as image:
+                    return ImageOps.fit(
+                        image.convert("RGB"),
+                        PANEL_SIZE,
+                        method=Image.Resampling.LANCZOS,
+                    )
+            except OSError:
+                continue
 
-    topic = _topic_scene(f"{headline} {summary}")
-    prop_left, prop_top = 458, 260
+    if full_backgrounds:
+        try:
+            with Image.open(full_backgrounds[0]) as image:
+                return ImageOps.fit(
+                    image.convert("RGB"),
+                    PANEL_SIZE,
+                    method=Image.Resampling.LANCZOS,
+                )
+        except OSError:
+            pass
+
+    base_color = "#7BC8F6" if panel_index in (0, 3) else "#F9D95C"
+    image = Image.new("RGBA", PANEL_SIZE, base_color)
+    _draw_scenery_layers(image, assets.backgrounds)
+    return image.convert("RGB")
+
+
+def _draw_scenery_layers(
+    image: Image.Image, background_paths: tuple[Path, ...]
+) -> None:
+    layer_positions = {
+        "cloudlayer1": (0, 60, (PANEL_SIZE[0], 220)),
+        "hills": (0, 205, (PANEL_SIZE[0], 190)),
+        "groundlayer1": (0, 270, (PANEL_SIZE[0], 180)),
+    }
+    for layer_name, (left, top, size) in layer_positions.items():
+        path = next(
+            (
+                candidate
+                for candidate in background_paths
+                if candidate.stem.casefold() == layer_name
+            ),
+            None,
+        )
+        if path is None:
+            continue
+        try:
+            with Image.open(path) as source:
+                layer = source.convert("RGBA").resize(
+                    size,
+                    Image.Resampling.LANCZOS,
+                )
+            image.alpha_composite(layer, (left, top))
+        except OSError:
+            continue
+
+
+def _topic_icon_path(
+    assets: SceneArtAssets,
+    headline: str,
+    summary: str,
+) -> Optional[Path]:
+    story_text = f"{headline} {summary}".casefold()
+    topic = _topic_scene(story_text)
+    topic_keywords = TOPIC_SCENES.get(topic, (topic, (topic,)))[1]
+    candidates = []
+    for path in assets.topic_icons:
+        searchable = path.as_posix().casefold()
+        score = 0
+        if topic in path.stem.casefold():
+            score += 10
+        for keyword in topic_keywords:
+            if re.search(r"\b" + re.escape(keyword.casefold()) + r"\b", searchable):
+                score += 2
+        if score:
+            candidates.append((score, path.as_posix().casefold(), path))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: (item[0], item[1]))[2]
+
+
+def _load_asset_image(path: Path) -> Optional[Image.Image]:
+    if path.suffix.casefold() == ".svg":
+        try:
+            import cairosvg
+        except ImportError:
+            return None
+        try:
+            image_bytes = cairosvg.svg2png(
+                bytestring=path.read_bytes(),
+                output_width=256,
+                output_height=256,
+            )
+        except (OSError, ValueError, RuntimeError):
+            return None
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as image:
+                return image.convert("RGBA")
+        except (OSError, ValueError):
+            return None
+    try:
+        with Image.open(path) as image:
+            return image.convert("RGBA")
+    except (OSError, ValueError):
+        return None
+
+
+def _draw_topic_prop(
+    draw: ImageDraw.ImageDraw, topic: str, prop_left: int, prop_top: int
+) -> None:
+    ink = COLORS["ink"]
     if topic == "weather":
         draw.ellipse((prop_left, prop_top, prop_left + 60, prop_top + 38), fill="white", outline=ink, width=3)
         draw.ellipse((prop_left + 25, prop_top - 16, prop_left + 82, prop_top + 38), fill="white", outline=ink, width=3)
@@ -515,53 +1184,186 @@ def _draw_local_background(
         draw.polygon(((prop_left + 42, prop_top - 2), (prop_left + 84, prop_top + 64), (prop_left, prop_top + 64)), fill="#F9D95C", outline=ink)
         draw.line((prop_left + 42, prop_top + 18, prop_left + 42, prop_top + 42), fill=ink, width=5)
         draw.ellipse((prop_left + 39, prop_top + 48, prop_left + 45, prop_top + 54), fill=ink)
+    elif topic == "law":
+        draw.line((prop_left + 45, prop_top + 8, prop_left + 45, prop_top + 74), fill=ink, width=5)
+        draw.line((prop_left + 17, prop_top + 27, prop_left + 73, prop_top + 27), fill=ink, width=5)
+        draw.line((prop_left + 20, prop_top + 27, prop_left + 8, prop_top + 54), fill=ink, width=3)
+        draw.line((prop_left + 70, prop_top + 27, prop_left + 82, prop_top + 54), fill=ink, width=3)
+        draw.arc((prop_left - 1, prop_top + 43, prop_left + 25, prop_top + 60), 0, 180, fill=ink, width=3)
+        draw.arc((prop_left + 57, prop_top + 43, prop_left + 83, prop_top + 60), 0, 180, fill=ink, width=3)
+        draw.line((prop_left + 23, prop_top + 75, prop_left + 67, prop_top + 75), fill=ink, width=5)
+    elif topic == "battery":
+        draw.rounded_rectangle(
+            (prop_left + 5, prop_top + 8, prop_left + 76, prop_top + 68),
+            radius=8,
+            fill="#51A875",
+            outline=ink,
+            width=4,
+        )
+        draw.rectangle(
+            (prop_left + 29, prop_top, prop_left + 52, prop_top + 10),
+            fill=ink,
+        )
+        draw.polygon(
+            (
+                (prop_left + 43, prop_top + 17),
+                (prop_left + 29, prop_top + 41),
+                (prop_left + 41, prop_top + 41),
+                (prop_left + 35, prop_top + 59),
+                (prop_left + 53, prop_top + 34),
+                (prop_left + 42, prop_top + 34),
+            ),
+            fill="#F9D95C",
+            outline=ink,
+        )
     else:
-        draw.rectangle((prop_left + 5, prop_top + 4, prop_left + 62, prop_top + 66), fill="#FFF9E9", outline=ink, width=4)
-        draw.ellipse((prop_left + 57, prop_top + 32, prop_left + 91, prop_top + 66), outline=ink, width=5)
-        draw.line((prop_left + 83, prop_top + 60, prop_left + 99, prop_top + 78), fill=ink, width=6)
-    return image
+        draw.rounded_rectangle(
+            (prop_left + 5, prop_top + 4, prop_left + 76, prop_top + 76),
+            radius=12,
+            fill="#FFF9E9",
+            outline=ink,
+            width=4,
+        )
+        draw.ellipse(
+            (prop_left + 24, prop_top + 19, prop_left + 55, prop_top + 50),
+            outline=ink,
+            width=5,
+        )
+        draw.line(
+            (prop_left + 49, prop_top + 46, prop_left + 68, prop_top + 65),
+            fill=ink,
+            width=6,
+        )
 
 
-def _draw_local_robot() -> Image.Image:
-    image = Image.new("RGBA", (380, 420), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    ink = "#111111"
-    silver = "#B8C2CA"
-    cream = "#FFF2D6"
-    draw.ellipse((94, 376, 174, 414), fill=silver, outline=ink, width=5)
-    draw.ellipse((208, 376, 288, 414), fill=silver, outline=ink, width=5)
-    draw.line((76, 268, 38, 315), fill=silver, width=24)
-    draw.line((304, 268, 342, 315), fill=silver, width=24)
-    draw.ellipse((22, 300, 58, 336), fill=silver, outline=ink, width=4)
-    draw.ellipse((322, 300, 358, 336), fill=silver, outline=ink, width=4)
-    draw.ellipse((64, 102, 316, 386), fill=silver, outline=ink, width=7)
-    draw.ellipse((87, 130, 293, 302), fill=cream, outline=ink, width=4)
-    draw.ellipse((112, 184, 164, 238), fill="white", outline=ink, width=4)
-    draw.ellipse((216, 184, 268, 238), fill="white", outline=ink, width=4)
-    draw.ellipse((130, 203, 150, 225), fill=ink)
-    draw.ellipse((232, 203, 252, 225), fill=ink)
-    draw.ellipse((181, 258, 199, 278), fill=ink)
-    draw.rounded_rectangle((158, 318, 222, 351), radius=7, fill="#51A875", outline=ink, width=4)
-    draw.rounded_rectangle((119, 43, 261, 117), radius=14, fill="#F9D95C", outline=ink, width=6)
-    draw.polygon(((84, 108), (296, 108), (314, 128), (66, 128)), fill="#F9D95C", outline=ink)
-    for x in (60, 320):
-        draw.ellipse((x - 25, 197, x + 25, 247), fill="#E84B4B", outline=ink, width=5)
-    return image
+def _metric_callout_text(headline: str, summary: str) -> str:
+    impact = _build_panels(headline, summary)[2].dialogue
+    metrics = re.findall(
+        r"\b\d[\d,.]*\s?(?:%|percent|minutes?|hours?|days?|weeks?|months?|years?)\b",
+        summary,
+        re.IGNORECASE,
+    )
+    if len(metrics) >= 2:
+        first_metric = re.sub(r"\s*percent$", "%", metrics[0], flags=re.IGNORECASE)
+        return f"{first_metric} IN {metrics[1]}".upper()
+    return _story_caption(impact)
+
+
+def _draw_studio_content(
+    panel: Image.Image,
+    panel_index: int,
+    headline: str,
+    summary: str,
+    assets: Optional[SceneArtAssets] = None,
+) -> None:
+    assets = assets or _discover_scene_art_assets(SCENE_ART_DIR)
+    if panel_index == 1:
+        draw = ImageDraw.Draw(panel)
+        draw.ellipse(
+            (408, 148, 574, 314),
+            fill="#FFF9E9",
+            outline=COLORS["ink"],
+            width=4,
+        )
+        icon_path = _topic_icon_path(assets, headline, summary)
+        icon = _load_asset_image(icon_path) if icon_path is not None else None
+        if icon is None:
+            _draw_topic_prop(
+                draw,
+                _topic_scene(f"{headline} {summary}"),
+                447,
+                190,
+            )
+        else:
+            icon = ImageOps.contain(
+                icon,
+                (126, 126),
+                method=Image.Resampling.LANCZOS,
+            )
+            panel.alpha_composite(
+                icon,
+                (
+                    491 - icon.width // 2,
+                    231 - icon.height // 2,
+                ),
+            )
+    elif panel_index == 2:
+        draw = ImageDraw.Draw(panel)
+        left, top, right, bottom = 378, 160, 578, 282
+        badge_path = next(
+            (
+                path
+                for path in assets.ui_badges
+                if path.stem.casefold() == "button_rectangle_depth_gloss"
+            ),
+            None,
+        )
+        badge = _load_asset_image(badge_path) if badge_path is not None else None
+        if badge is not None:
+            badge = ImageOps.fit(
+                badge,
+                (right - left, bottom - top),
+                method=Image.Resampling.LANCZOS,
+            )
+            panel.alpha_composite(badge, (left, top))
+        else:
+            draw.rounded_rectangle(
+                (left, top, right, bottom),
+                radius=22,
+                fill="#FFD84D",
+                outline=COLORS["ink"],
+                width=4,
+            )
+        star_path = next(
+            (path for path in assets.ui_badges if path.stem.casefold() == "star"),
+            None,
+        )
+        star = _load_asset_image(star_path) if star_path is not None else None
+        if star is not None:
+            star = ImageOps.contain(
+                star,
+                (48, 48),
+                method=Image.Resampling.LANCZOS,
+            )
+            panel.alpha_composite(star, (right - star.width + 3, top - 24))
+
+        text = _metric_callout_text(headline, summary)
+        font_size = 21
+        font = _font(font_size, bold=True, asset_fonts=assets.fonts)
+        max_width = right - left - 34
+        lines = _wrap_text(draw, text, font, max_width)
+        line_height = 25
+        while (
+            len(lines) * line_height > bottom - top - 20
+            or any(draw.textbbox((0, 0), line, font=font)[2] > max_width for line in lines)
+        ) and font_size > 10:
+            font_size -= 1
+            font = _font(font_size, bold=True, asset_fonts=assets.fonts)
+            lines = _wrap_text(draw, text, font, max_width)
+            line_height = font_size + 3
+        text_height = len(lines) * line_height
+        text_top = top + (bottom - top - text_height) // 2
+        for line in lines:
+            bounds = draw.textbbox((0, 0), line, font=font)
+            text_left = left + (right - left - (bounds[2] - bounds[0])) // 2
+            draw.text((text_left, text_top), line, fill=COLORS["ink"], font=font)
+            text_top += line_height
 
 
 def _draw_speech_bubble(
     draw: ImageDraw.ImageDraw,
     text: str,
 ) -> None:
-    left, top = 318, 18
-    right, bottom = PANEL_SIZE[0] - 18, 120
+    text = text.upper()
+    left, top = 270, 14
+    right, bottom = PANEL_SIZE[0] - 18, 128
     tail_start = (left + 30, bottom - 5)
     tail_end = (left + 82, bottom - 5)
     tail_tip = (MASCOT_MOUTH[0] + 35, MASCOT_MOUTH[1] - 30)
     draw.polygon((tail_start, tail_tip, tail_end), fill="white")
     draw.rounded_rectangle(
         (left, top, right, bottom),
-        radius=32,
+        radius=38,
         fill="white",
         outline="#111111",
         width=3,
@@ -570,12 +1372,17 @@ def _draw_speech_bubble(
     draw.line((tail_tip, tail_end), fill="#111111", width=3)
     inner_width = right - left - 28
     inner_height = bottom - top - 20
-    font = _font(21, bold=True)
-    line_height = 25
+    font_size = 21
+    font = _font(font_size, bold=True)
+    line_height = font_size + 4
     lines = _wrap_text(draw, text, font, inner_width)
-    while len(lines) * line_height > inner_height and line_height > 16:
-        line_height -= 1
-        font = _font(line_height - 4, bold=True)
+    while (
+        len(lines) * line_height > inner_height
+        or any(draw.textbbox((0, 0), line, font=font)[2] > inner_width for line in lines)
+    ) and font_size > 8:
+        font_size -= 1
+        line_height = font_size + 4
+        font = _font(font_size, bold=True)
         lines = _wrap_text(draw, text, font, inner_width)
     text_height = len(lines) * line_height
     y = top + (bottom - top - text_height) // 2
@@ -590,19 +1397,34 @@ def _draw_caption(
     draw: ImageDraw.ImageDraw, panel_x: int, panel_y: int, caption: str
 ) -> None:
     caption = caption.upper()
-    font = _font(18, bold=True)
-    bounds = draw.textbbox((0, 0), caption, font=font)
-    width = bounds[2] - bounds[0]
-    left = panel_x + PANEL_SIZE[0] - width - 12
-    top = panel_y + PANEL_SIZE[1] - (bounds[3] - bounds[1]) - 10
-    draw.text(
-        (left, top),
-        caption,
-        fill=COLORS["ink"],
-        font=font,
-        stroke_width=2,
-        stroke_fill="white",
-    )
+    font_size = 20
+    font = _font(font_size, bold=True)
+    lines = _wrap_text(draw, caption, font, PANEL_SIZE[0] - 24)
+    while (
+        any(
+            draw.textbbox((0, 0), line, font=font)[2] > PANEL_SIZE[0] - 24
+            for line in lines
+        )
+        and font_size > 8
+    ):
+        font_size -= 1
+        font = _font(font_size, bold=True)
+        lines = _wrap_text(draw, caption, font, PANEL_SIZE[0] - 24)
+    sample_bounds = draw.textbbox((0, 0), "AG", font=font)
+    line_height = sample_bounds[3] - sample_bounds[1] + 4
+    top = panel_y + PANEL_SIZE[1] - line_height * len(lines) - 10
+    for line in lines:
+        bounds = draw.textbbox((0, 0), line, font=font)
+        left = panel_x + PANEL_SIZE[0] - (bounds[2] - bounds[0]) - 12
+        draw.text(
+            (left, top),
+            line,
+            fill=COLORS["ink"],
+            font=font,
+            stroke_width=2,
+            stroke_fill="white",
+        )
+        top += line_height
 
 
 def _compose(
@@ -611,6 +1433,9 @@ def _compose(
     panels: list[Panel],
     banner_title: str,
     source_url: str,
+    headline: str,
+    summary: str,
+    assets: SceneArtAssets,
 ) -> Image.Image:
     canvas = Image.new("RGB", CANVAS_SIZE, COLORS["cream"])
     draw = ImageDraw.Draw(canvas)
@@ -636,6 +1461,13 @@ def _compose(
             PANEL_SIZE,
             method=Image.Resampling.LANCZOS,
         ).convert("RGBA")
+        _draw_studio_content(panel, index, headline, summary, assets)
+        shadow = Image.new("RGBA", PANEL_SIZE, (0, 0, 0, 0))
+        ImageDraw.Draw(shadow).ellipse(
+            (54, PANEL_SIZE[1] - 32, 270, PANEL_SIZE[1] - 7),
+            fill=(28, 35, 44, 90),
+        )
+        panel.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(10)))
         mascot = ImageOps.contain(
             mascots[index].convert("RGBA"),
             MASCOT_SIZE,
@@ -687,14 +1519,19 @@ def generate_cf_comic(
     source_url: str = "",
     cache_dir: str | Path = CACHE_DIR,
     scene_art_dir: str | Path = SCENE_ART_DIR,
+    force_refresh: bool = False,
 ) -> ComicResult:
     """Public convenience function; existing comic generators remain unchanged."""
     return CloudflareComicGenerator(cache_dir, scene_art_dir).generate(
-        story_id, headline, summary, source_url
+        story_id,
+        headline,
+        summary,
+        source_url,
+        force_refresh=force_refresh,
     )
 
 
-def run_live_preview() -> int:
+def run_live_preview(force_refresh: bool = False) -> int:
     generator = CloudflareComicGenerator()
     missing = [
         name
@@ -720,6 +1557,7 @@ def run_live_preview() -> int:
             "The prototype reached an 80 percent charge in 12 minutes. "
             "Further testing is planned before commercial use."
         ),
+        force_refresh=force_refresh,
     )
     if not result.used_image_provider:
         print(
@@ -739,5 +1577,5 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", help="Generate a real Cloudflare preview")
     arguments = parser.parse_args()
     if arguments.live:
-        raise SystemExit(run_live_preview())
+        raise SystemExit(run_live_preview(force_refresh=True))
     print("Run test_cf_comic.py for offline tests, or add --live for Cloudflare generation.")
