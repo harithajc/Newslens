@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import requests
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 if "--live" in sys.argv[1:]:
     from cf_comic_generator import run_live_preview
@@ -35,8 +35,11 @@ with patch("dotenv.load_dotenv"):
         _build_panels,
         _draw_caption,
         _draw_local_background,
+        _draw_studio_background,
         _draw_studio_content,
         _discover_scene_art_assets,
+        _extract_mascot_cutout,
+        _fill_magnifier_lens,
         _generate_story_copy,
         _mascot_source_paths,
         _metric_callout_text,
@@ -49,9 +52,9 @@ with patch("dotenv.load_dotenv"):
     )
 
 
-def _image_response(image_format="PNG"):
+def _image_response(image_format="PNG", color="#65B9ED"):
     buffer = io.BytesIO()
-    Image.new("RGB", (64, 64), "#65B9ED").save(buffer, format=image_format)
+    Image.new("RGB", (64, 64), color).save(buffer, format=image_format)
     return {
         "success": True,
         "result": {"image": base64.b64encode(buffer.getvalue()).decode("ascii")},
@@ -119,7 +122,9 @@ class CloudflareComicTests(unittest.TestCase):
                     "result": {"response": generated_copy}
                 }
             else:
-                response.json.return_value = _image_response()
+                prompt = kwargs["json"]["prompt"]
+                color = "#65B9ED" if "city street" in prompt else "#6C9F73"
+                response.json.return_value = _image_response(color=color)
             return response
 
         post.side_effect = respond
@@ -157,30 +162,20 @@ class CloudflareComicTests(unittest.TestCase):
         ]
         self.assertEqual(len(set(prompts)), 2)
         self.assertEqual(prompts[0], first.panels[0].prompt)
-        self.assertEqual(prompts[0], first.panels[3].prompt)
-        self.assertEqual(prompts[1], first.panels[1].prompt)
-        self.assertEqual(first.panels[1].prompt, first.panels[2].prompt)
+        self.assertEqual(prompts[1], first.panels[3].prompt)
+        self.assertNotEqual(prompts[0], prompts[1])
         self.assertIn("clear yellow sidewalk", prompts[0])
-        self.assertIn("empty bottom-right corner", prompts[0])
-        self.assertIn("solid sunny-yellow background #F9D95C", first.panels[1].prompt)
+        self.assertIn("city-park landscape", prompts[1])
         self.assertIn(
-            "clean 2D cel-shaded comic background, no text, no letters, no words, "
-            "no signs, no watermarks, wide shot with open space on the left",
-            prompts[0],
-        )
-        self.assertIn(
-            "architecture and objects only, zero characters, zero robots, "
-            "zero people, zero faces, zero mascots",
-            prompts[0],
-        )
-        self.assertNotIn(
-            "clear for a speech bubble",
+            "empty 2D cel-shaded comic scenery background, architecture or "
+            "landscape only, NO robots, NO people, NO characters, NO figures, "
+            "NO text, NO signs, wide shot",
             prompts[0],
         )
         for prompt in prompts:
-            self.assertIn("zero robots", prompt)
-            self.assertIn("no text", prompt)
-            self.assertNotIn("robot reporter", prompt)
+            self.assertIn("NO robots", prompt)
+            self.assertIn("NO text", prompt)
+            self.assertNotIn("robot", prompt.replace("NO robots", ""))
         self.assertEqual(
             flux_calls[0].kwargs["headers"]["Authorization"],
             "Bearer token",
@@ -192,6 +187,21 @@ class CloudflareComicTests(unittest.TestCase):
         self.assertTrue(2 <= len(first.banner_title.split()) <= 4)
         panel_x = MARGIN
         panel_y = HEADER_HEIGHT + MARGIN
+        panel_four_y = panel_y + PANEL_SIZE[1] + 16
+        self.assertNotEqual(
+            first.image.getpixel((panel_x + 550, panel_y + 200)),
+            first.image.getpixel(
+                (panel_x + PANEL_SIZE[0] + 16 + 550, panel_four_y + 200)
+            ),
+        )
+        self.assertEqual(
+            first.image.getpixel(
+                (panel_x + PANEL_SIZE[0] + 16 + 350, panel_y + 340)
+            ),
+            first.image.getpixel(
+                (panel_x + 350, panel_four_y + 340)
+            ),
+        )
         self.assertEqual(
             first.image.getpixel((panel_x + PANEL_SIZE[0] - 30, panel_y + 34)),
             (255, 255, 255),
@@ -221,7 +231,7 @@ class CloudflareComicTests(unittest.TestCase):
                     / "backgrounds"
                 ).iterdir()
             ),
-            ["flux_a.png", "flux_b.png"],
+            ["scene_0.png", "scene_1.png"],
         )
         self.assertEqual(
             len(list((self.cache_dir / "mascot_cutouts").glob("*_clean.png"))),
@@ -388,9 +398,13 @@ class CloudflareComicTests(unittest.TestCase):
         self.assertTrue(panels[3].dialogue.endswith("?"))
         self.assertIn("electric car charging", panels[3].dialogue.casefold())
         self.assertTrue(panels[3].caption.isupper())
-        self.assertIn("80", panels[3].caption)
+        self.assertIn("BATTERY", panels[3].caption)
         self.assertTrue(2 <= len(panels[1].caption.split()) <= 4)
-        self.assertTrue(2 <= len(panels[3].caption.split()) <= 4)
+        self.assertTrue(2 <= len(panels[3].caption.split()) <= 3)
+        self.assertNotEqual(
+            panels[3].caption.split(),
+            panels[3].dialogue.split()[:3],
+        )
         self.assertTrue(
             all(
                 6 <= len(panel.dialogue.split()) <= 10
@@ -436,6 +450,28 @@ class CloudflareComicTests(unittest.TestCase):
         self.assertTrue(2 <= len(captions[1].split()) <= 4)
         self.assertEqual(captions[3], "MASS PRODUCTION NEXT?")
         self.assertEqual(_banner_title(headline), "New Battery Design")
+
+    def test_panel_four_caption_does_not_repeat_question_prefix(self):
+        headline = "New battery design could speed electric car charging"
+        summary = "The prototype reached 80 percent charge in 12 minutes."
+        payload = {
+            "panels": [
+                "Researchers tested a new battery design today.",
+                "The prototype reached an 80 percent charge in 12 minutes.",
+                "Testing continues before a commercial launch.",
+                "Would faster charging change your next car choice?",
+            ],
+            "banner": "New Battery Design",
+            "captions": ["PROTOTYPE REACHED 80%", "WOULD FASTER CHARGING"],
+        }
+
+        normalized = _normalize_story_copy(payload, headline, summary)
+
+        self.assertIsNotNone(normalized)
+        panels, captions, _ = normalized
+        self.assertNotEqual(captions[3], "WOULD FASTER CHARGING")
+        self.assertTrue(2 <= len(captions[3].split()) <= 3)
+        self.assertNotEqual(captions[3].split(), panels[3].split()[:3])
 
     @patch("cf_comic_generator.requests.post")
     def test_decodes_jpeg_image_response(self, post):
@@ -635,6 +671,56 @@ class CloudflareComicTests(unittest.TestCase):
 
         self.assertEqual(panel.getpixel((390, 175)), expected_badge.getpixel((12, 15)))
 
+    def test_metric_badge_uses_bold_comic_font_and_keeps_currency_symbol(self):
+        assets = _discover_scene_art_assets(SCENE_ART_DIR)
+        panel = Image.new("RGBA", PANEL_SIZE, "#65B9ED")
+
+        with patch(
+            "cf_comic_generator._font",
+            return_value=ImageFont.load_default(),
+        ) as make_font:
+            _draw_studio_content(
+                panel,
+                2,
+                "Grant funds new school program",
+                "A $5.2 million grant supports 40 percent of schools.",
+                assets,
+            )
+
+        self.assertEqual(
+            _story_caption("Prices rise $5.2 million."),
+            "PRICES RISE $5.2 MILLION",
+        )
+        self.assertIn(
+            "$5.2",
+            _metric_callout_text(
+                "Grant funds new school program",
+                "A $5.2 million grant supports 40 percent of schools.",
+            ),
+        )
+        self.assertTrue(make_font.call_args_list)
+        self.assertTrue(
+            all(
+                call.kwargs.get("bold") is True and "asset_fonts" not in call.kwargs
+                for call in make_font.call_args_list
+            )
+        )
+        self.assertEqual(make_font.call_args_list[0].args[0], 24)
+
+    def test_magnifier_cutout_fills_lens_with_sky_blue(self):
+        lens = Image.new("RGB", (1264, 848), "white")
+        _fill_magnifier_lens(lens)
+        self.assertEqual(lens.getpixel((610, 380)), (227, 246, 255))
+
+        cutout = _extract_mascot_cutout(SCENE_ART_DIR / "magnifier.jpeg")
+        colors = {
+            color
+            for _, color in cutout.getcolors(
+                maxcolors=cutout.width * cutout.height
+            )
+        }
+        self.assertIn((227, 246, 255, 255), colors)
+
     def test_missing_scene_art_fails_instead_of_drawing_a_robot(self):
         empty_art_dir = self.root / "empty_scene_art"
         empty_art_dir.mkdir()
@@ -658,26 +744,33 @@ class CloudflareComicTests(unittest.TestCase):
             background_dir / "backgroundColorGrass.png"
         )
         city = _draw_local_background(0, self.art_dir)
-        studio = _draw_local_background(1, self.art_dir)
+        landscape = _draw_local_background(3, self.art_dir)
+        studio = _draw_studio_background()
         panel_two = studio.convert("RGBA")
-        panel_three = studio.convert("RGBA")
+        panel_three = _draw_studio_background().convert("RGBA")
         headline = "New battery design could speed electric car charging"
         summary = "The prototype reached 80 percent charge in 12 minutes."
         _draw_studio_content(panel_two, 1, headline, summary, _discover_scene_art_assets(self.art_dir))
         _draw_studio_content(panel_three, 2, headline, summary, _discover_scene_art_assets(self.art_dir))
 
         self.assertEqual(city.getpixel((20, 20)), (101, 185, 237))
-        self.assertEqual(studio.getpixel((20, 20)), (81, 168, 117))
-        self.assertEqual(panel_two.getpixel((400, 160))[:3], (81, 168, 117))
-        self.assertNotEqual(panel_three.getpixel((400, 160))[:3], (81, 168, 117))
-        self.assertNotEqual(panel_two.getpixel((400, 160)), panel_three.getpixel((400, 160)))
+        self.assertEqual(landscape.getpixel((20, 20)), (81, 168, 117))
+        self.assertNotEqual(studio.getpixel((300, 180)), (249, 217, 92))
+        self.assertEqual(
+            panel_two.getpixel((350, 340)),
+            panel_three.getpixel((350, 340)),
+        )
+        self.assertNotEqual(
+            panel_two.getpixel((440, 210)),
+            panel_three.getpixel((440, 210)),
+        )
         self.assertEqual(_metric_callout_text(headline, summary), "80% IN 12 MINUTES")
 
     def test_battery_story_gets_a_clean_battery_prop(self):
         headline = "New battery design could speed electric car charging"
 
         self.assertEqual(_topic_scene(headline), "battery")
-        background = _draw_local_background(1).convert("RGBA")
+        background = _draw_studio_background().convert("RGBA")
         _draw_studio_content(background, 1, headline, "")
         self.assertNotEqual(background.getpixel((440, 210))[:3], (249, 217, 92))
 
@@ -739,6 +832,11 @@ class CloudflareComicTests(unittest.TestCase):
         )
         self.assertIn("PROTOTYPE", panels[1].caption)
         self.assertIn("BATTERY", panels[3].caption)
+        self.assertTrue(2 <= len(panels[3].caption.split()) <= 3)
+        self.assertNotEqual(
+            panels[3].caption.split(),
+            panels[3].dialogue.split()[:3],
+        )
         self.assertTrue(panels[3].dialogue.endswith("?"))
 
     def test_panel_four_asks_a_story_specific_question_without_a_milestone(self):

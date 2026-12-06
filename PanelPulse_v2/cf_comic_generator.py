@@ -39,7 +39,7 @@ CANVAS_SIZE = (
     MARGIN * 2 + PANEL_SIZE[1] * 2 + GUTTER + HEADER_HEIGHT,
 )
 MASCOT_CROP_RIGHT = 0.52
-BACKGROUND_SLOTS = (0, 1, 1, 0)
+BACKGROUND_SLOTS = (0, None, None, 1)
 MASCOT_SIZE = (320, 390)
 MASCOT_MOUTH = (235, 195)
 
@@ -187,6 +187,9 @@ class CloudflareComicGenerator:
 
         for index, panel in enumerate(panels):
             slot = BACKGROUND_SLOTS[index]
+            if slot is None:
+                backgrounds.append(_draw_studio_background())
+                continue
             background = scene_images.get(slot)
             if background is None:
                 background = (
@@ -301,8 +304,7 @@ class CloudflareComicGenerator:
         if panel_index not in (0, 1):
             raise ValueError(f"Unknown background slot: {panel_index}")
         folder = self.cache_dir / story_key / "backgrounds"
-        scene = "a" if panel_index == 0 else "b"
-        return folder / f"flux_{scene}.png"
+        return folder / f"scene_{panel_index}.png"
 
     def _cached_story_copy(
         self, story_key: str, headline: str, summary: str
@@ -359,7 +361,10 @@ class CloudflareComicGenerator:
         for panel_index in range(4):
             source_path = source_paths[panel_index % len(source_paths)]
             relative_path = source_path.relative_to(self.scene_art_dir).as_posix()
-            source_key = hashlib.sha256(relative_path.encode("utf-8")).hexdigest()[:12]
+            cache_identity = relative_path
+            if source_path.stem.casefold() == "magnifier":
+                cache_identity += "|lens-fill-e3f6ff-v1"
+            source_key = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()[:12]
             cache_path = cutout_dir / f"{source_path.stem}_{source_key}_artwork_clean.png"
             cutout = None
             if cache_path.is_file() and not force_refresh:
@@ -592,10 +597,26 @@ def _remove_corner_background(image: Image.Image, threshold: int = 48) -> Image.
     return image
 
 
+def _fill_magnifier_lens(image: Image.Image) -> None:
+    width, height = image.size
+    lens_box = (
+        round(width * 0.4304),
+        round(height * 0.3479),
+        round(width * 0.535),
+        round(height * 0.553),
+    )
+    ImageDraw.Draw(image).ellipse(lens_box, fill="#E3F6FF")
+
+
 def _extract_mascot_cutout(source_path: Path) -> Image.Image:
     with Image.open(source_path) as source:
-        right = int(source.width * MASCOT_CROP_RIGHT)
-        cropped = source.crop((0, 0, right, source.height))
+        image_source = source.convert("RGB")
+        is_magnifier = source_path.stem.casefold() == "magnifier"
+        if is_magnifier:
+            _fill_magnifier_lens(image_source)
+        crop_right = 0.58 if is_magnifier else MASCOT_CROP_RIGHT
+        right = int(source.width * crop_right)
+        cropped = image_source.crop((0, 0, right, source.height))
         image = _remove_corner_background(cropped)
     alpha = image.getchannel("A")
     alpha = alpha.filter(ImageFilter.MinFilter(3)).filter(
@@ -610,22 +631,17 @@ def _extract_mascot_cutout(source_path: Path) -> Image.Image:
 
 def _background_prompt(panel_index: int) -> str:
     scene = (
-        "bright sky-blue city street, a clear yellow sidewalk along the "
-        "lower third, distant simple buildings only, an empty bottom-right "
-        "corner, architecture and objects only, zero characters, zero robots, "
-        "zero people, zero faces, zero mascots"
-        if panel_index in (0, 3)
-        else (
-            "clean modern studio with a solid sunny-yellow background "
-            "#F9D95C, no street, no buildings, no props, no objects, "
-            "zero characters, zero robots, zero people, zero faces, zero mascots"
-        )
+        "bright sky-blue city street with a clear yellow sidewalk and distant "
+        "buildings, open space near the lower-right corner"
+        if panel_index == 0
+        else "sunny open city-park landscape with distant buildings and a clear horizon"
     )
     return (
-        "clean 2D cel-shaded comic background, no text, no letters, no words, "
-        "no signs, no watermarks, wide shot with open space on the left; "
+        "empty 2D cel-shaded comic scenery background, architecture or "
+        "landscape only, NO robots, NO people, NO characters, NO figures, "
+        "NO text, NO signs, wide shot; "
         + scene
-        + "; no speech bubbles, no captions, no borders"
+        + "; no watermarks, speech bubbles, captions, or borders"
     )
 
 
@@ -658,11 +674,17 @@ def _build_panels(headline: str, summary: str) -> list[Panel]:
             prompt=_background_prompt(index),
             caption=(
                 _story_caption(
-                    f"{key_impact if index == 3 else story_lines[index]} "
-                    f"{headline} {summary}"
+                    f"{story_lines[index]} {headline} {summary}"
                 )
-                if index in (1, 3)
-                else None
+                if index == 1
+                else (
+                    _story_caption(
+                        f"{headline} {key_impact} {summary}",
+                        max_words=3,
+                    )
+                    if index == 3
+                    else None
+                )
             ),
         )
         for index in range(4)
@@ -715,19 +737,21 @@ def _short_story_line(text: str) -> str:
     return line.rstrip(".,;:!?") + "."
 
 
-def _story_caption(line: str) -> str:
+def _story_caption(line: str, max_words: int = 4) -> str:
     ignored = {
         "a", "an", "and", "are", "as", "at", "for", "from", "in", "is",
         "could", "does", "how", "mean", "new", "of", "on", "or", "the",
         "to", "was", "were", "what", "with", "would", "you", "your",
     }
     words = re.findall(
-        r"\d[\d,]*(?:\.\d+)?%?|[A-Za-z]+(?:['-][A-Za-z]+)*",
+        r"\$?\d[\d,]*(?:\.\d+)?%?|[A-Za-z]+(?:['-][A-Za-z]+)*",
         line,
     )
-    selected = [word for word in words if word.casefold() not in ignored][:4]
+    selected = [
+        word for word in words if word.casefold() not in ignored
+    ][:max_words]
     for word in words:
-        if len(selected) >= 3:
+        if len(selected) >= min(max_words, 3):
             break
         if word.casefold() not in {item.casefold() for item in selected}:
             selected.append(word)
@@ -751,7 +775,9 @@ def _generate_story_copy(
         "direct, thought-provoking question grounded in the story. Keep every "
         "panel a complete sentence of 6 to 10 words. Add two short uppercase "
         "takeaway captions "
-        "for panels 2 and 4. Use only facts stated in the title and summary. "
+        "for panel 2 and a distinct 2-3 word uppercase takeaway for panel 4; "
+        "do not repeat panel 4's bubble. Use only facts stated in the title "
+        "and summary. "
         "Return raw JSON only, with exactly these keys: panels (a list of four "
         "strings), banner (a string), and captions (a list of two strings). "
         "Do not use markdown fences or add commentary. Title: "
@@ -882,7 +908,15 @@ def _normalize_story_copy(
             raw_caption,
             panels[panel_index],
             story_text,
+            max_words=3 if panel_index == 3 else 4,
         )
+        if panel_index == 3 and _caption_repeats_dialogue(
+            captions[panel_index],
+            panels[panel_index],
+        ):
+            fallback_caption = _build_panels(headline, summary)[3].caption
+            if fallback_caption is not None:
+                captions[panel_index] = fallback_caption
 
     raw_banner = payload.get("banner")
     banner = (
@@ -893,17 +927,27 @@ def _normalize_story_copy(
     return panels, captions, banner
 
 
+def _caption_repeats_dialogue(caption: str, dialogue: str) -> bool:
+    caption_words = re.findall(r"[a-z0-9$%]+", caption.casefold())
+    dialogue_words = re.findall(r"[a-z0-9$%]+", dialogue.casefold())
+    return bool(caption_words) and caption_words == dialogue_words[: len(caption_words)]
+
+
 def _normalize_caption(
-    caption: Optional[str], panel: str, story_text: str
+    caption: Optional[str],
+    panel: str,
+    story_text: str,
+    max_words: int = 4,
 ) -> str:
     cleaned_caption = _clean_text(caption or "")
     normalized_caption = cleaned_caption.strip(" .,:;!?").upper()
     if normalized_caption.startswith(("READ MORE", "KEY FACT")):
         cleaned_caption = ""
-    complete_caption = _complete_short_label(cleaned_caption, 2, 4)
+    complete_caption = _complete_short_label(cleaned_caption, 2, max_words)
     if complete_caption is not None:
         return complete_caption.upper()
-    return _story_caption(f"{panel} {story_text}")
+    fallback = story_text if max_words == 3 else f"{panel} {story_text}"
+    return _story_caption(fallback, max_words=max_words)
 
 
 def _complete_short_label(
@@ -1041,7 +1085,7 @@ def _draw_local_background(
     assets = assets or _discover_scene_art_assets(scene_art_dir)
     background_names = (
         ("backgroundempty", "backgroundcolorgrass")
-        if panel_index in (0, 3)
+        if panel_index == 0
         else ("backgroundcolorgrass", "backgroundempty")
     )
     full_backgrounds = [
@@ -1069,6 +1113,13 @@ def _draw_local_background(
             except OSError:
                 continue
 
+    if panel_index == 3:
+        scenery_names = {"cloudlayer1", "hills", "groundlayer1"}
+        if any(path.stem.casefold() in scenery_names for path in assets.backgrounds):
+            image = Image.new("RGBA", PANEL_SIZE, "#7BC8F6")
+            _draw_scenery_layers(image, assets.backgrounds)
+            return image.convert("RGB")
+
     if full_backgrounds:
         try:
             with Image.open(full_backgrounds[0]) as image:
@@ -1084,6 +1135,17 @@ def _draw_local_background(
     image = Image.new("RGBA", PANEL_SIZE, base_color)
     _draw_scenery_layers(image, assets.backgrounds)
     return image.convert("RGB")
+
+
+def _draw_studio_background() -> Image.Image:
+    background = Image.new("RGBA", PANEL_SIZE, "#F9D95C")
+    spotlight = Image.new("RGBA", PANEL_SIZE, (0, 0, 0, 0))
+    ImageDraw.Draw(spotlight).ellipse(
+        (70, -35, 540, 405),
+        fill=(255, 249, 218, 76),
+    )
+    background.alpha_composite(spotlight.filter(ImageFilter.GaussianBlur(52)))
+    return background.convert("RGB")
 
 
 def _draw_scenery_layers(
@@ -1344,17 +1406,17 @@ def _draw_studio_content(
             panel.alpha_composite(star, (right - star.width + 3, top - 24))
 
         text = _metric_callout_text(headline, summary)
-        font_size = 18
-        font = _font(font_size, bold=True, asset_fonts=assets.fonts)
+        font_size = 24
+        font = _font(font_size, bold=True)
         max_width = right - left - 34
         lines = _wrap_text(draw, text, font, max_width)
-        line_height = 22
+        line_height = font_size + 3
         while (
             len(lines) * line_height > bottom - top - 20
             or any(draw.textbbox((0, 0), line, font=font)[2] > max_width for line in lines)
         ) and font_size > 10:
             font_size -= 1
-            font = _font(font_size, bold=True, asset_fonts=assets.fonts)
+            font = _font(font_size, bold=True)
             lines = _wrap_text(draw, text, font, max_width)
             line_height = font_size + 3
         text_height = len(lines) * line_height
