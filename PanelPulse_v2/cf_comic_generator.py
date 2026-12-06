@@ -6,6 +6,7 @@ import base64
 import binascii
 import hashlib
 import html
+import importlib
 import io
 import json
 import os
@@ -37,8 +38,6 @@ CANVAS_SIZE = (
     MARGIN * 2 + PANEL_SIZE[0] * 2 + GUTTER,
     MARGIN * 2 + PANEL_SIZE[1] * 2 + GUTTER + HEADER_HEIGHT,
 )
-MASCOT_SCENES = ("newspaper", "magnifier", "newspaper_calm", "closing_calm")
-POSE_PATTERN = "pose_*.png"
 MASCOT_CROP_RIGHT = 0.52
 BACKGROUND_SLOTS = (0, 1, 1, 0)
 MASCOT_SIZE = (320, 390)
@@ -55,7 +54,6 @@ TOPIC_SCENES = {
     "transport": ("transport", ("flight", "train", "metro", "airport", "traffic")),
     "warning": ("warning", ("accident", "crash", "fire", "blast", "earthquake")),
 }
-SCENE_EXTENSIONS = (".jpeg", ".jpg", ".png", ".webp")
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 ICON_EXTENSIONS = IMAGE_EXTENSIONS + (".svg",)
 KNOWN_MASCOT_NAMES = {
@@ -514,16 +512,25 @@ def _mascot_source_paths(
         return [generic_poses[index % len(generic_poses)] for index in range(4)]
 
     topic = _topic_scene(f"{headline} {summary}")
+    panel_three_preferences = (
+        (topic, "checkmark", "health")
+        if topic != "magnifier"
+        else ("checkmark", "health")
+    )
     panel_preferences = (
         ("newspaper",),
         ("magnifier",),
-        (topic, "checkmark", "health"),
+        panel_three_preferences,
         ("closing_calm",),
     )
     selected = []
     for panel_index, preferred_names in enumerate(panel_preferences):
         source = next(
-            (named_poses[name] for name in preferred_names if name in named_poses),
+            (
+                named_poses[name]
+                for name in preferred_names
+                if name in named_poses and named_poses[name] not in selected
+            ),
             None,
         )
         if source is None:
@@ -601,6 +608,27 @@ def _extract_mascot_cutout(source_path: Path) -> Image.Image:
     return image.crop(bounds)
 
 
+def _background_prompt(panel_index: int) -> str:
+    scene = (
+        "bright sky-blue city street, a clear yellow sidewalk along the "
+        "lower third, distant simple buildings only, an empty bottom-right "
+        "corner, architecture and objects only, zero characters, zero robots, "
+        "zero people, zero faces, zero mascots"
+        if panel_index in (0, 3)
+        else (
+            "clean modern studio with a solid sunny-yellow background "
+            "#F9D95C, no street, no buildings, no props, no objects, "
+            "zero characters, zero robots, zero people, zero faces, zero mascots"
+        )
+    )
+    return (
+        "clean 2D cel-shaded comic background, no text, no letters, no words, "
+        "no signs, no watermarks, wide shot with open space on the left; "
+        + scene
+        + "; no speech bubbles, no captions, no borders"
+    )
+
+
 def _build_panels(headline: str, summary: str) -> list[Panel]:
     summary_sentences = [
         sentence.strip()
@@ -627,25 +655,7 @@ def _build_panels(headline: str, summary: str) -> list[Panel]:
     return [
         Panel(
             dialogue=story_lines[index],
-            prompt=(
-                "clean 2D cel-shaded comic background, no text, no letters, "
-                "no words, no signs, no watermarks, wide shot with open space "
-                "on the left; "
-                + (
-                    "bright sky-blue city street, a clear sidewalk along the "
-                    "lower third, distant simple buildings only, an empty "
-                    "bottom-right corner, architecture only, zero characters, "
-                    "zero robots, zero people, zero faces, zero mascots"
-                )
-                if index in (0, 3)
-                else (
-                    "clean modern studio with a solid sunny-yellow "
-                    "background #F9D95C, no street, no buildings, no props, "
-                    "no objects, zero characters, zero robots, zero people, "
-                    "zero faces, zero mascots"
-                )
-            )
-            + "; no speech bubbles, no captions, no borders",
+            prompt=_background_prompt(index),
             caption=(
                 _story_caption(
                     f"{key_impact if index == 3 else story_lines[index]} "
@@ -684,7 +694,7 @@ def _closer_question(headline: str) -> str:
     ]
     topic_words = [word for word in words if word and word.casefold() not in ignored]
     topic = " ".join(topic_words[-3:]) or headline
-    return f"What does {topic} mean for you?"
+    return f"What do you think about {topic}?"
 
 
 def _is_complete_question(text: str) -> bool:
@@ -693,14 +703,15 @@ def _is_complete_question(text: str) -> bool:
         len(words) >= 4
         and text.rstrip().endswith("?")
         and words[0].casefold()
-        in {"can", "could", "did", "do", "does", "how", "is", "are", "what", "when", "where", "who", "why", "will", "would"}
+        in {
+            "can", "could", "did", "do", "does", "how", "is", "are", "what",
+            "might", "should", "when", "where", "who", "why", "will", "would",
+        }
     )
 
 
 def _short_story_line(text: str) -> str:
     line = text.strip().rstrip(".!?")
-    if len(line.split()) < 6:
-        line = f"The story reports: {line}"
     return line.rstrip(".,;:!?") + "."
 
 
@@ -710,7 +721,10 @@ def _story_caption(line: str) -> str:
         "could", "does", "how", "mean", "new", "of", "on", "or", "the",
         "to", "was", "were", "what", "with", "would", "you", "your",
     }
-    words = re.findall(r"[A-Za-z0-9%'-]+", line)
+    words = re.findall(
+        r"\d[\d,]*(?:\.\d+)?%?|[A-Za-z]+(?:['-][A-Za-z]+)*",
+        line,
+    )
     selected = [word for word in words if word.casefold() not in ignored][:4]
     for word in words:
         if len(selected) >= 3:
@@ -1129,11 +1143,13 @@ def _topic_icon_path(
 def _load_asset_image(path: Path) -> Optional[Image.Image]:
     if path.suffix.casefold() == ".svg":
         try:
-            import cairosvg
+            renderer = getattr(importlib.import_module("cairosvg"), "svg2png", None)
         except ImportError:
             return None
+        if renderer is None:
+            return None
         try:
-            image_bytes = cairosvg.svg2png(
+            image_bytes = renderer(
                 bytestring=path.read_bytes(),
                 output_width=256,
                 output_height=256,
@@ -1328,11 +1344,11 @@ def _draw_studio_content(
             panel.alpha_composite(star, (right - star.width + 3, top - 24))
 
         text = _metric_callout_text(headline, summary)
-        font_size = 21
+        font_size = 18
         font = _font(font_size, bold=True, asset_fonts=assets.fonts)
         max_width = right - left - 34
         lines = _wrap_text(draw, text, font, max_width)
-        line_height = 25
+        line_height = 22
         while (
             len(lines) * line_height > bottom - top - 20
             or any(draw.textbbox((0, 0), line, font=font)[2] > max_width for line in lines)

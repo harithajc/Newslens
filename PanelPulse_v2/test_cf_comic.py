@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import requests
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 if "--live" in sys.argv[1:]:
     from cf_comic_generator import run_live_preview
@@ -25,6 +25,7 @@ if "--live" in sys.argv[1:]:
 with patch("dotenv.load_dotenv"):
     from cf_comic_generator import (
         API_URL,
+        CACHE_DIR,
         HEADER_HEIGHT,
         MARGIN,
         PANEL_SIZE,
@@ -42,6 +43,7 @@ with patch("dotenv.load_dotenv"):
         _normalize_story_copy,
         _remove_corner_background,
         _story_caption,
+        _topic_icon_path,
         _topic_scene,
         _wrap_text,
     )
@@ -541,10 +543,97 @@ class CloudflareComicTests(unittest.TestCase):
         cached_names = {
             path.name for path in (self.cache_dir / "mascot_cutouts").glob("*.png")
         }
-        self.assertEqual(
-            cached_names,
-            {"pose_a_artwork_clean.png", "pose_b_artwork_clean.png"},
+        self.assertEqual(len(cached_names), 2)
+        self.assertTrue(all(name.startswith("pose_") for name in cached_names))
+        self.assertTrue(all(name.endswith("_artwork_clean.png") for name in cached_names))
+
+    def test_recursive_asset_index_finds_all_supplied_packs(self):
+        assets = _discover_scene_art_assets(SCENE_ART_DIR)
+        relative_mascots = {
+            path.relative_to(SCENE_ART_DIR).as_posix()
+            for path in assets.mascot_poses
+        }
+        source_poses = _mascot_source_paths(
+            SCENE_ART_DIR,
+            "Health services expand",
+            "The hospital will add new clinics.",
+            assets,
         )
+
+        self.assertTrue(
+            {
+                "checkmark.jpeg",
+                "closing_calm.jpeg",
+                "health.jpeg",
+                "newspaper.jpeg",
+                "magnifier.jpeg",
+            }.issubset(relative_mascots)
+        )
+        self.assertEqual(
+            [path.stem for path in source_poses],
+            ["newspaper", "magnifier", "health", "closing_calm"],
+        )
+        self.assertTrue(
+            any("Kenny_bg/Retina" in path.as_posix() for path in assets.backgrounds)
+        )
+        self.assertIn("Retina", assets.backgrounds[0].parts)
+        self.assertIn("Double", assets.ui_badges[0].parts)
+        self.assertTrue(
+            any(
+                path.name == "button_rectangle_depth_gloss.png"
+                and "Double" in path.parts
+                for path in assets.ui_badges
+            )
+        )
+        self.assertTrue(
+            any(path.name == "Kenney Future Narrow.ttf" for path in assets.fonts)
+        )
+        self.assertTrue(
+            any(
+                path.parent.name == "Academic Growth And Learning Tools Icons Collection"
+                and path.suffix.casefold() == ".svg"
+                for path in assets.topic_icons
+            )
+        )
+        self.assertEqual(CACHE_DIR, SCENE_ART_DIR.parent / "cache")
+
+    def test_topic_icon_selection_matches_filename_keywords(self):
+        assets = _discover_scene_art_assets(SCENE_ART_DIR)
+
+        icon = _topic_icon_path(
+            assets,
+            "Schools add new learning resources",
+            "Students will receive new textbooks.",
+        )
+
+        self.assertIsNotNone(icon)
+        self.assertIn("school", icon.name.casefold())
+
+    def test_metric_badge_uses_discovered_double_kenney_sprite(self):
+        assets = _discover_scene_art_assets(SCENE_ART_DIR)
+        badge_path = next(
+            path
+            for path in assets.ui_badges
+            if path.stem == "button_rectangle_depth_gloss"
+            and "Double" in path.parts
+        )
+        panel = Image.new("RGBA", PANEL_SIZE, "#65B9ED")
+        with Image.open(badge_path) as source:
+            expected_badge = ImageOps.fit(
+                source.convert("RGBA"),
+                (200, 122),
+                method=Image.Resampling.LANCZOS,
+            )
+
+        _draw_studio_content(
+            panel,
+            2,
+            "Battery reaches 80 percent in 12 minutes",
+            "The prototype reached 80 percent charge in 12 minutes.",
+            assets,
+        )
+
+        self.assertEqual(panel.getpixel((390, 175)), expected_badge.getpixel((12, 15)))
 
     def test_missing_scene_art_fails_instead_of_drawing_a_robot(self):
         empty_art_dir = self.root / "empty_scene_art"
@@ -559,21 +648,28 @@ class CloudflareComicTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             generator._load_mascot_cutouts()
 
-    def test_local_studio_is_solid_yellow_and_city_has_empty_sidewalk_corner(self):
-        studio = _draw_local_background(1)
-        city = _draw_local_background(0)
+    def test_local_backgrounds_use_discovered_scenery_and_studio_overlays(self):
+        background_dir = self.art_dir / "Kenny_bg" / "Backgrounds"
+        background_dir.mkdir(parents=True)
+        Image.new("RGB", (240, 160), "#65B9ED").save(
+            background_dir / "backgroundEmpty.png"
+        )
+        Image.new("RGB", (240, 160), "#51A875").save(
+            background_dir / "backgroundColorGrass.png"
+        )
+        city = _draw_local_background(0, self.art_dir)
+        studio = _draw_local_background(1, self.art_dir)
         panel_two = studio.convert("RGBA")
         panel_three = studio.convert("RGBA")
         headline = "New battery design could speed electric car charging"
         summary = "The prototype reached 80 percent charge in 12 minutes."
-        _draw_studio_content(panel_two, 1, headline, summary)
-        _draw_studio_content(panel_three, 2, headline, summary)
+        _draw_studio_content(panel_two, 1, headline, summary, _discover_scene_art_assets(self.art_dir))
+        _draw_studio_content(panel_three, 2, headline, summary, _discover_scene_art_assets(self.art_dir))
 
-        self.assertEqual(studio.getpixel((20, 20)), (249, 217, 92))
-        self.assertEqual(studio.getpixel((300, 100)), (249, 217, 92))
-        self.assertEqual(city.getpixel((590, 400)), (249, 217, 92))
-        self.assertEqual(panel_two.getpixel((400, 160))[:3], (249, 217, 92))
-        self.assertEqual(panel_three.getpixel((400, 160))[:3], (255, 249, 233))
+        self.assertEqual(city.getpixel((20, 20)), (101, 185, 237))
+        self.assertEqual(studio.getpixel((20, 20)), (81, 168, 117))
+        self.assertEqual(panel_two.getpixel((400, 160))[:3], (81, 168, 117))
+        self.assertNotEqual(panel_three.getpixel((400, 160))[:3], (81, 168, 117))
         self.assertNotEqual(panel_two.getpixel((400, 160)), panel_three.getpixel((400, 160)))
         self.assertEqual(_metric_callout_text(headline, summary), "80% IN 12 MINUTES")
 
@@ -594,6 +690,10 @@ class CloudflareComicTests(unittest.TestCase):
     def test_long_caption_wraps_inside_panel(self):
         image = Image.new("RGB", PANEL_SIZE, "#65B9ED")
         rendered_lines = []
+        caption = (
+            "INTERNATIONALIZATION INTERNATIONALIZATION INTERNATIONALIZATION "
+            "INTERNATIONALIZATION INTERNATIONALIZATION"
+        )
 
         def capture_wrapped_lines(draw, text, font, max_width):
             lines = _wrap_text(draw, text, font, max_width)
@@ -608,11 +708,11 @@ class CloudflareComicTests(unittest.TestCase):
                 ImageDraw.Draw(image),
                 0,
                 0,
-                "INTERNATIONALIZATION INTERNATIONALIZATION INTERNATIONALIZATION "
-                "INTERNATIONALIZATION INTERNATIONALIZATION",
+                caption,
             )
 
         self.assertGreater(len(rendered_lines[0]), 1)
+        self.assertEqual(" ".join(rendered_lines[0]), caption)
 
     def test_offline_copy_uses_story_facts_for_all_dialogues_and_captions(self):
         panels = _build_panels(

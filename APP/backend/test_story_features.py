@@ -231,8 +231,11 @@ class StoryFeatureTests(unittest.TestCase):
             metadata_cache = cache_root / "metadata"
             comic_cache.mkdir()
             metadata_cache.mkdir()
+            generator_cache = cache_root / "generator_cache"
             with patch.object(main, "V2_COMIC_CACHE_DIR", comic_cache), patch.object(
                 main, "V2_COMIC_METADATA_DIR", metadata_cache
+            ), patch.object(
+                main, "V2_GENERATOR_CACHE_ROOT", generator_cache
             ), patch.object(main, "get_story_by_id", return_value=story), patch.object(
                 main.comic_v2_cf,
                 "generate_cf_comic",
@@ -250,6 +253,10 @@ class StoryFeatureTests(unittest.TestCase):
             self.assertTrue(first.comic_url.startswith("/cached-comics/"))
             self.assertTrue(first.used_image_provider)
             self.assertEqual(generate.call_count, 2)
+            self.assertEqual(
+                generate.call_args_list[0].kwargs["cache_dir"],
+                generator_cache,
+            )
             self.assertFalse(generate.call_args_list[0].kwargs["force_refresh"])
             self.assertTrue(generate.call_args_list[1].kwargs["force_refresh"])
 
