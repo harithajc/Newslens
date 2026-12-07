@@ -10,3 +10,9 @@ output/
 .env
 .env.*
 PanelPulse_v2/generated_cache/
+
+.env
+PanelPulse_v2/cache/
+PanelPulse_v2/generated_cache/
+PanelPulse_v2/output/
+__pycache__/

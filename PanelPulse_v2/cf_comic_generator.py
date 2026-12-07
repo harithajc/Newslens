@@ -665,23 +665,32 @@ def _build_panels(headline: str, summary: str) -> list[Panel]:
             iter(later_sentences),
             summary_sentences[0] if summary_sentences else headline,
         )
-    key_impact = _short_story_line(metric_sentence)
+    key_impact = _short_panel_three_line(metric_sentence)
     closer = _closer_question(headline)
     story_lines = (hook, core_fact, key_impact, closer)
+    panel_two_caption = _takeaway_caption(
+        f"{story_lines[1]} {summary} {headline}"
+    )
+    panel_four_caption = _takeaway_caption(
+        f"{headline} {key_impact} {summary}"
+    )
+    if panel_four_caption == panel_two_caption:
+        year = _olympic_year(f"{headline} {summary}")
+        if year:
+            panel_four_caption = f"{year} OLYMPICS"
+        else:
+            panel_four_caption = _takeaway_caption(key_impact)
+            if panel_four_caption == panel_two_caption:
+                panel_four_caption = "KEY IMPACT"
     return [
         Panel(
             dialogue=story_lines[index],
             prompt=_background_prompt(index),
             caption=(
-                _story_caption(
-                    f"{story_lines[index]} {headline} {summary}"
-                )
+                panel_two_caption
                 if index == 1
                 else (
-                    _story_caption(
-                        f"{headline} {key_impact} {summary}",
-                        max_words=3,
-                    )
+                    panel_four_caption
                     if index == 3
                     else None
                 )
@@ -703,20 +712,44 @@ def _has_metric_or_impact(text: str) -> bool:
     )
 
 
+def _olympic_year(text: str) -> Optional[str]:
+    for pattern in (
+        r"\b(20\d{2})\s+(?:(?:summer|winter)\s+)?olympic\w*\b",
+        r"\bolympic\w*(?:\s+(?:in|for|of))?\s+(20\d{2})\b",
+    ):
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    return None
+
+
 def _closer_question(headline: str) -> str:
+    lowered_headline = headline.casefold()
+    if (
+        "olympic" in lowered_headline
+        and "india" in lowered_headline
+        and re.search(r"\b(?:host|hosting|bid)\b", lowered_headline)
+    ):
+        year = _olympic_year(headline)
+        if year:
+            return f"Could India host the Olympics in {year}?"
+        return "Could India host the Olympics in the future?"
+
     ignored = {
         "a", "after", "an", "and", "are", "as", "at", "be", "been", "before",
         "but", "by", "can", "could", "for", "from", "has", "have", "in", "into",
         "is", "it", "may", "might", "of", "on", "or", "should", "the", "their",
-        "to", "was", "were", "will", "with",
+        "to", "was", "were", "will", "with", "when", "what", "who", "where",
+        "why", "how", "speaks", "speaking", "believes", "says", "said", "must",
+        "plans", "plan", "could", "would", "should", "new", "speed",
     }
     words = [
         word.strip(".,:;!?()[]{}\"'")
         for word in headline.split()
     ]
     topic_words = [word for word in words if word and word.casefold() not in ignored]
-    topic = " ".join(topic_words[-3:]) or headline
-    return f"What do you think about {topic}?"
+    topic = " ".join(topic_words[-3:]) or "this development"
+    return f"How could {topic} change daily life?"
 
 
 def _is_complete_question(text: str) -> bool:
@@ -724,6 +757,11 @@ def _is_complete_question(text: str) -> bool:
     return (
         len(words) >= 4
         and text.rstrip().endswith("?")
+        and not re.search(
+            r"\babout\s+(?:when|where|who|why|how)\b",
+            text,
+            re.IGNORECASE,
+        )
         and words[0].casefold()
         in {
             "can", "could", "did", "do", "does", "how", "is", "are", "what",
@@ -735,6 +773,25 @@ def _is_complete_question(text: str) -> bool:
 def _short_story_line(text: str) -> str:
     line = text.strip().rstrip(".!?")
     return line.rstrip(".,;:!?") + "."
+
+
+def _short_panel_three_line(text: str, max_chars: int = 95) -> str:
+    cleaned = _clean_text(text)
+    sentence = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)[0].strip()
+    if not sentence:
+        return ""
+    ending = sentence[-1] if sentence[-1] in ".!?" else "."
+    sentence = sentence.rstrip(".!?")
+    available_chars = max_chars - len(ending)
+    if len(sentence) > available_chars:
+        clipped = sentence[:available_chars]
+        boundary = clipped.rfind(" ")
+        if boundary > 0:
+            sentence = clipped[:boundary].rstrip(" ,;:")
+        else:
+            sentence = "Key update"
+        ending = "."
+    return sentence + ending
 
 
 def _story_caption(line: str, max_words: int = 4) -> str:
@@ -758,6 +815,40 @@ def _story_caption(line: str, max_words: int = 4) -> str:
     return " ".join(selected).upper()
 
 
+def _takeaway_caption(text: str, max_words: int = 3) -> str:
+    cleaned = _clean_text(text)
+    lowered = cleaned.casefold()
+    if "olympic" in lowered:
+        if re.search(r"\b(?:host|hosting)\b", lowered):
+            return "OLYMPIC HOSTING"
+        if re.search(r"\bbid\b", lowered):
+            return "OLYMPIC BID"
+        return "OLYMPIC GAMES"
+    if "sports" in lowered and "reform" in lowered:
+        return "SPORTS REFORM"
+
+    ignored = {
+        "a", "about", "after", "an", "and", "are", "as", "at", "be", "been",
+        "before", "but", "by", "can", "could", "do", "does", "did", "for",
+        "from", "has", "have", "had", "how", "in", "into", "is", "it", "may",
+        "might", "must", "new", "of", "on", "or", "should", "says", "said",
+        "speaks", "speaking", "the", "their", "to", "was", "were", "what",
+        "when", "where", "which", "who", "why", "will", "with", "would",
+        "believes", "expects", "expected", "plans", "planned", "wants",
+        "reached", "reaches", "improves", "improved", "reduces", "reduced",
+        "increases", "increased", "www", "com", "http", "https", "timesofindia",
+        "indiatimes", "toi", "toisa",
+    }
+    words = re.findall(
+        r"\$?\d[\d,]*(?:\.\d+)?%?|[A-Za-z]+(?:['-][A-Za-z]+)*",
+        cleaned,
+    )
+    selected = [
+        word for word in words if word.casefold() not in ignored
+    ][:max_words]
+    return " ".join(selected).upper() if len(selected) >= 2 else "KEY UPDATE"
+
+
 def _generate_story_copy(
     headline: str,
     summary: str,
@@ -774,8 +865,7 @@ def _generate_story_copy(
         "or impact; panel 4 gives a concrete next-step milestone or asks a "
         "direct, thought-provoking question grounded in the story. Keep every "
         "panel a complete sentence of 6 to 10 words. Add two short uppercase "
-        "takeaway captions "
-        "for panel 2 and a distinct 2-3 word uppercase takeaway for panel 4; "
+        "distinct 2-3 word uppercase takeaway captions for panels 2 and 4; "
         "do not repeat panel 4's bubble. Use only facts stated in the title "
         "and summary. "
         "Return raw JSON only, with exactly these keys: panels (a list of four "
@@ -891,6 +981,7 @@ def _normalize_story_copy(
         return None
 
     panels = [_trim_generated_line(panel) for panel in panels]
+    panels[2] = _short_panel_three_line(panels[2])
     if not _is_complete_question(panels[3]):
         panels[3] = _closer_question(headline)
     raw_captions = payload.get("captions")
@@ -906,9 +997,8 @@ def _normalize_story_copy(
             raw_caption = raw_captions[caption_index]
         captions[panel_index] = _normalize_caption(
             raw_caption,
-            panels[panel_index],
             story_text,
-            max_words=3 if panel_index == 3 else 4,
+            max_words=3,
         )
         if panel_index == 3 and _caption_repeats_dialogue(
             captions[panel_index],
@@ -917,6 +1007,14 @@ def _normalize_story_copy(
             fallback_caption = _build_panels(headline, summary)[3].caption
             if fallback_caption is not None:
                 captions[panel_index] = fallback_caption
+
+    if captions[1] == captions[3]:
+        fallback_caption = _build_panels(headline, summary)[3].caption
+        captions[3] = (
+            fallback_caption
+            if fallback_caption and fallback_caption != captions[1]
+            else "KEY IMPACT"
+        )
 
     raw_banner = payload.get("banner")
     banner = (
@@ -935,7 +1033,6 @@ def _caption_repeats_dialogue(caption: str, dialogue: str) -> bool:
 
 def _normalize_caption(
     caption: Optional[str],
-    panel: str,
     story_text: str,
     max_words: int = 4,
 ) -> str:
@@ -946,8 +1043,7 @@ def _normalize_caption(
     complete_caption = _complete_short_label(cleaned_caption, 2, max_words)
     if complete_caption is not None:
         return complete_caption.upper()
-    fallback = story_text if max_words == 3 else f"{panel} {story_text}"
-    return _story_caption(fallback, max_words=max_words)
+    return _takeaway_caption(story_text, max_words=max_words)
 
 
 def _complete_short_label(
@@ -959,7 +1055,8 @@ def _complete_short_label(
     dangling_words = {
         "a", "an", "and", "as", "at", "but", "by", "for", "from",
         "in", "into", "of", "on", "or", "the", "to", "with", "could",
-        "may", "might", "will", "would",
+        "may", "might", "will", "would", "believes", "says", "said", "when",
+        "speaks", "speaking", "must", "should", "plans", "planned",
     }
     if words[-1].strip(".,;:!?").casefold() in dangling_words:
         return None
@@ -1315,16 +1412,44 @@ def _draw_topic_prop(
 
 
 def _metric_callout_text(headline: str, summary: str) -> str:
-    impact = _build_panels(headline, summary)[2].dialogue
-    metrics = re.findall(
-        r"\b\d[\d,.]*\s?(?:%|percent|minutes?|hours?|days?|weeks?|months?|years?)\b",
-        summary,
+    story_text = _clean_text(f"{headline} {summary}")
+    year = _olympic_year(story_text)
+    if year:
+        return f"{year} OLYMPICS"
+
+    ordinal = re.search(
+        r"\b(\d+(?:st|nd|rd|th))\s+(gold|medal|place)\b",
+        story_text,
         re.IGNORECASE,
     )
+    if ordinal:
+        return f"{ordinal.group(1)} {ordinal.group(2)}".upper()
+
+    metric_pattern = re.compile(
+            r"(?<!\w)(\$)?(\d[\d,]*(?:\.\d+)?)\s*"
+        r"(%|percent|million|billion|minutes?|hours?|days?|weeks?|months?|years?)"
+        r"(?![A-Za-z])"
+        r"(?:\s+(faster|slower|higher|lower|stronger|quicker))?",
+        re.IGNORECASE,
+    )
+    metrics = list(metric_pattern.finditer(story_text))
+
+    def format_metric(metric: re.Match[str]) -> str:
+        currency, amount, unit, comparison = metric.groups()
+        if unit.casefold() == "percent" or unit == "%":
+            value = f"{currency or ''}{amount}%"
+        else:
+            value = f"{currency or ''}{amount} {unit}"
+        if comparison:
+            value += f" {comparison}"
+        return value.upper()
+
     if len(metrics) >= 2:
-        first_metric = re.sub(r"\s*percent$", "%", metrics[0], flags=re.IGNORECASE)
-        return f"{first_metric} IN {metrics[1]}".upper()
-    return _story_caption(impact)
+        return f"{format_metric(metrics[0])} IN {format_metric(metrics[1])}"
+    if metrics:
+        return format_metric(metrics[0])
+
+    return _takeaway_caption(headline, max_words=2)
 
 
 def _draw_studio_content(

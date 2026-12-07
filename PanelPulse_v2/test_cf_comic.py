@@ -424,6 +424,65 @@ class CloudflareComicTests(unittest.TestCase):
             "New Battery Design",
         )
 
+    def test_long_panel_three_bubble_and_olympic_badge_stay_compact(self):
+        headline = "When Abhinav Bindra speaks of India hosting the 2036 Olympics"
+        summary = (
+            "TOISA 2026 reports India is considering a bid to host the 2036 Olympics. "
+            "Speaking Timesofindia Com TOISA says the country must demonstrate "
+            "readiness through reforms, long-term planning, and athlete support "
+            "before the next bidding cycle."
+        )
+
+        panels = _build_panels(headline, summary)
+        badge = _metric_callout_text(headline, summary)
+
+        self.assertLessEqual(len(panels[2].dialogue), 95)
+        self.assertTrue(panels[2].dialogue.endswith((".", "!", "?")))
+        self.assertEqual(badge, "2036 OLYMPICS")
+        self.assertNotIn("TIMESOFINDIA", badge)
+        self.assertTrue(2 <= len(panels[1].caption.split()) <= 3)
+        self.assertTrue(2 <= len(panels[3].caption.split()) <= 3)
+        self.assertNotEqual(panels[1].caption, panels[3].caption)
+        self.assertEqual(panels[3].dialogue, "Could India host the Olympics in 2036?")
+
+    def test_generated_panel_three_caption_and_question_are_normalized(self):
+        headline = "When Abhinav Bindra speaks of India hosting the 2036 Olympics"
+        summary = "TOISA 2026 reports India is considering a bid to host the 2036 Olympics."
+        payload = {
+            "panels": [
+                "The story opens with a new Olympic proposal.",
+                "Abhinav Bindra believes Olympic reforms can help.",
+                (
+                    "India must begin speaking timesofindia com TOISA about "
+                    "planning several new venues for the future."
+                ),
+                "What do you think about when Abhinav Bindra?",
+            ],
+            "captions": [
+                "ABHINAV BINDRA BELIEVES OLYMPIC",
+                "OLYMPIC GAMES WILL",
+            ],
+        }
+
+        normalized = _normalize_story_copy(payload, headline, summary)
+
+        self.assertIsNotNone(normalized)
+        panels, captions, _ = normalized
+        self.assertLessEqual(len(panels[2]), 95)
+        self.assertEqual(panels[3], "Could India host the Olympics in 2036?")
+        self.assertEqual(captions[1], "OLYMPIC HOSTING")
+        self.assertEqual(captions[3], "2036 OLYMPICS")
+
+    def test_metric_badge_extracts_stats_without_copying_surrounding_text(self):
+        self.assertEqual(
+            _metric_callout_text("A faster charge", "The battery reached 80% faster."),
+            "80% FASTER",
+        )
+        self.assertEqual(
+            _metric_callout_text("Shooter wins gold", "She earned her 1st gold medal."),
+            "1ST GOLD",
+        )
+
     def test_long_generated_labels_fall_back_without_truncating(self):
         headline = "New battery design could speed electric car charging"
         summary = "The prototype reached 80 percent charge in 12 minutes."

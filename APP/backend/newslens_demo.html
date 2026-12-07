@@ -52,6 +52,7 @@ button.chip { font: inherit; font-size: 0.9rem; background: transparent; color: 
 .story h2 { font-size: 1.12rem; line-height: 1.35; }
 .meta { color: var(--muted); font-size: 0.88rem; margin-bottom: 8px; }
 .actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 12px; }
+.style-badge { display: inline-block; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink); font-size: 0.8rem; font-weight: 600; }
 .slot img { display: block; width: 100%; max-width: 640px; height: auto; border: 1px solid var(--line); border-radius: 6px; margin: 12px 0 8px; }
 .slot ol { padding-left: 22px; margin: 0; }
 .slot li { margin-bottom: 4px; }
@@ -90,7 +91,14 @@ details { margin-top: 28px; color: var(--muted); font-size: 0.92rem; }
         <label>How many
           <input id="count" type="number" min="1" max="50" value="10">
         </label>
-        <button class="go" id="get-news">Get latest news</button>
+        <label>Comic style
+          <select id="news-style">
+            <option value="auto">Auto</option>
+            <option value="comic_strip">Comic Strip (AI-Assisted)</option>
+            <option value="editorial">Editorial Storyboard</option>
+          </select>
+        </label>
+        <button class="go" id="get-news" type="button">Get latest news</button>
       </div>
       <p class="muted" style="margin-top:12px">Stories are shown newest first for now. Ranking by importance comes after the model is trained.</p>
       <label class="check" style="margin-top:8px">
@@ -116,7 +124,14 @@ details { margin-top: 28px; color: var(--muted); font-size: 0.92rem; }
       <label style="margin-top:12px">Source link (the comic shows its website name)
         <input id="source" value="https://timesofindia.indiatimes.com/">
       </label>
-      <p style="margin-top:16px"><button class="go" id="make">Make comic</button></p>
+      <label style="margin-top:12px">Comic style
+        <select id="manual-style">
+          <option value="auto">Auto</option>
+          <option value="comic_strip">Comic Strip (AI-Assisted)</option>
+          <option value="editorial">Editorial Storyboard</option>
+        </select>
+      </label>
+      <p style="margin-top:16px"><button class="go" id="make" type="button">Make comic</button></p>
       <div id="manual-slot" class="slot" role="status"></div>
     </div>
   </section>
@@ -179,7 +194,7 @@ function showComic(slot, d, altText) {
   }
   const img = new Image();
   img.alt = altText;
-  img.src = baseUrl() + d.comic_url;
+  img.src = baseUrl() + d.comic_url + "?v=" + Date.now();
   img.onerror = () => slot.append(el("p", "error", "The comic was made, but the image could not be loaded from " + img.src));
   const full = el("a", "", "Open full size");
   full.href = img.src; full.target = "_blank"; full.rel = "noopener noreferrer";
@@ -189,7 +204,12 @@ function showComic(slot, d, altText) {
     li.append(el("strong", "", p.title + ": "), document.createTextNode(p.caption));
     list.append(li);
   }
-  slot.append(img, el("p", "muted", "AI-assisted comic."), full, el("h3", "", "What each panel says"), list);
+  const styleLabel = d.style === "comic_strip"
+    ? "Comic Strip (AI-Assisted)"
+    : "Editorial Storyboard";
+  const styleNote = el("p", "muted", "AI-assisted comic. ");
+  styleNote.append(el("span", "style-badge", styleLabel));
+  slot.append(img, styleNote, full, el("h3", "", "What each panel says"), list);
 }
 
 /* ---------- page 1: news ---------- */
@@ -214,6 +234,7 @@ function renderNews() {
     slot.setAttribute("role", "status");
     if (normallyAllowed || testAll) {
       const btn = el("button", "go", "See as comic");
+      btn.type = "button";
       btn.addEventListener("click", () => makeStoryComic(s, btn, slot));
       actions.append(btn);
       if (!normallyAllowed) actions.append(el("span", "muted", "Testing mode: the real app would hide this button."));
@@ -258,8 +279,9 @@ async function makeStoryComic(story, btn, slot) {
   btn.disabled = true; btn.textContent = "Making comic…";
   slot.textContent = "Making your comic. This takes a few seconds.";
   try {
-    const refresh = forceRefresh ? "?force_refresh=true" : "";
-    const d = await api("/api/v2/stories/" + encodeURIComponent(story.id) + "/comic" + refresh, { method: "POST" });
+    const params = new URLSearchParams({ style: $("#news-style").value });
+    if (forceRefresh) params.set("force_refresh", "true");
+    const d = await api("/api/v2/stories/" + encodeURIComponent(story.id) + "/comic?" + params.toString(), { method: "POST" });
     showComic(slot, d, "Four-panel comic about: " + story.title);
     btn.textContent = "Make it again";
   } catch (e) {
@@ -296,7 +318,12 @@ async function makeManual() {
     const d = await api("/api/v2/comics", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ headline, summary: $("#summary").value.trim(), source_url: $("#source").value.trim() }),
+      body: JSON.stringify({
+        headline,
+        summary: $("#summary").value.trim(),
+        source_url: $("#source").value.trim(),
+        style: $("#manual-style").value,
+      }),
     });
     showComic(slot, d, "Four-panel comic about: " + headline);
   } catch (e) {

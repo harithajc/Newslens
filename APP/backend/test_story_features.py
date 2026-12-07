@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi.responses import FileResponse
 from PIL import Image
 
 from APP.backend import database
@@ -15,7 +16,63 @@ from APP.backend.story_text import clean_story_text, is_comic_available
 from PanelPulse_v2 import comic
 
 
+EDITORIAL_SCRIPT = {
+    "banner_title": "LIBRARY OPENING",
+    "panels": [
+        {"bubble_text": "The library opens this week.", "mood": "hook"},
+        {
+            "bubble_text": "Visitors can use its reading rooms.",
+            "mood": "reveal",
+            "bottom_caption": "READING ROOMS",
+        },
+        {"bubble_text": "The city expects more local readers.", "mood": "context"},
+        {
+            "bubble_text": "What could the library change for residents?",
+            "mood": "closing",
+            "bottom_caption": "COMMUNITY ACCESS",
+        },
+    ],
+}
+
+
+def _save_editorial_test_image(_script, _scenes, output_path):
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (32, 32), "#F9D95C").save(output_path, format="PNG")
+    return output_path
+
+
 class StoryFeatureTests(unittest.TestCase):
+    def test_root_serves_the_demo_html_file(self):
+        response = main.root()
+
+        self.assertIsInstance(response, FileResponse)
+        self.assertEqual(
+            Path(response.path),
+            Path(main.__file__).with_name("newslens_demo.html"),
+        )
+        self.assertEqual(response.media_type, "text/html")
+
+    def test_manual_comic_request_accepts_a_style(self):
+        request = main.ComicRequest(
+            headline="A library opens",
+            style="editorial",
+        )
+        response = main.V2ComicResponse(
+            comic_url="/comics/editorial.png",
+            used_image_provider=False,
+            panels=[],
+            sensitive=False,
+            style="editorial",
+        )
+
+        with patch.object(main, "_render_v2_comic", return_value=response) as render:
+            result = main.create_comic_v2(request)
+
+        self.assertEqual(request.style, "editorial")
+        self.assertEqual(result.style, "editorial")
+        self.assertEqual(render.call_args.args[3], "editorial")
+
     def test_story_text_is_unescaped_stripped_and_collapsed(self):
         self.assertEqual(
             clean_story_text("  &lt;p&gt;J&amp;K  &lt;/p&gt;  <b>News</b> "),
@@ -212,7 +269,10 @@ class StoryFeatureTests(unittest.TestCase):
         story = {
             "id": "story-cache",
             "title": "City opens a new public library",
-            "summary": "The library opens on Monday.",
+            "summary": (
+                "The library opens on Monday and offers free reading rooms "
+                "for local residents."
+            ),
             "link": "https://example.com/library",
         }
         panels = [
@@ -241,17 +301,26 @@ class StoryFeatureTests(unittest.TestCase):
                 "generate_cf_comic",
                 return_value=result,
             ) as generate:
-                first = main.create_story_comic_v2("story-cache")
-                cached = main.create_story_comic_v2("story-cache")
+                first = main.create_story_comic_v2(
+                    "story-cache",
+                    style="comic_strip",
+                )
+                cached = main.create_story_comic_v2(
+                    "story-cache",
+                    style="comic_strip",
+                )
                 refreshed = main.create_story_comic_v2(
                     "story-cache",
                     force_refresh=True,
+                    style="comic_strip",
                 )
 
             self.assertEqual(first.comic_url, cached.comic_url)
             self.assertEqual(first.comic_url, refreshed.comic_url)
             self.assertTrue(first.comic_url.startswith("/cached-comics/"))
             self.assertTrue(first.used_image_provider)
+            self.assertEqual(first.style, "comic_strip")
+            self.assertTrue(first.comic_url.endswith("_comic_strip.png"))
             self.assertEqual(generate.call_count, 2)
             self.assertEqual(
                 generate.call_args_list[0].kwargs["cache_dir"],
@@ -260,9 +329,9 @@ class StoryFeatureTests(unittest.TestCase):
             self.assertFalse(generate.call_args_list[0].kwargs["force_refresh"])
             self.assertTrue(generate.call_args_list[1].kwargs["force_refresh"])
 
-    def test_story_comic_generation_exception_falls_back_to_local_v2(self):
+    def test_auto_style_uses_editorial_for_short_summaries(self):
         story = {
-            "id": "story-fallback",
+            "id": "story-short",
             "title": "City opens a new public library",
             "summary": "The library opens on Monday.",
             "link": "",
@@ -273,28 +342,141 @@ class StoryFeatureTests(unittest.TestCase):
             metadata_cache = cache_root / "metadata"
             comic_cache.mkdir(parents=True)
             metadata_cache.mkdir(parents=True)
-            output_dir = Path(temp_dir) / "output"
-            output_dir.mkdir()
-            with patch.object(main, "V2_CACHE_ROOT", cache_root), patch.object(
-                main, "V2_COMIC_CACHE_DIR", comic_cache
-            ), patch.object(main, "V2_COMIC_METADATA_DIR", metadata_cache), patch.object(
-                main, "OUTPUT_DIR", output_dir
-            ), patch.object(main, "get_story_by_id", return_value=story), patch.object(
+            with patch.object(main, "V2_COMIC_CACHE_DIR", comic_cache), patch.object(
+                main, "V2_COMIC_METADATA_DIR", metadata_cache
+            ), patch.object(
+                main, "get_story_by_id", return_value=story
+            ), patch.object(
+                main.comic_v2_cf,
+                "generate_cf_comic",
+            ) as generate, patch.object(
+                main.comic_v3,
+                "generate_comic_script_v3",
+                return_value=EDITORIAL_SCRIPT,
+            ), patch.object(
+                main.comic_v3,
+                "select_scene_paths_v3",
+                return_value=[],
+            ), patch.object(
+                main.comic_v3,
+                "render_comic_v3",
+                side_effect=_save_editorial_test_image,
+            ):
+                first = main.create_story_comic_v2("story-short")
+                cached = main.create_story_comic_v2("story-short")
+
+            self.assertEqual(first.style, "editorial")
+            self.assertFalse(first.used_image_provider)
+            self.assertEqual(first.comic_url, cached.comic_url)
+            self.assertTrue(first.comic_url.endswith("_auto.png"))
+            self.assertEqual(cached.style, "editorial")
+            generate.assert_not_called()
+            self.assertTrue((comic_cache / Path(first.comic_url).name).is_file())
+
+    def test_auto_style_falls_back_to_editorial_when_strip_generation_fails(self):
+        story = {
+            "id": "story-fallback",
+            "title": "City opens a new public library",
+            "summary": (
+                "The city opened a new public library with free reading rooms "
+                "and extended weekend hours for neighborhood residents."
+            ),
+            "link": "",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_root = Path(temp_dir) / "cache"
+            comic_cache = cache_root / "comics"
+            metadata_cache = cache_root / "metadata"
+            comic_cache.mkdir(parents=True)
+            metadata_cache.mkdir(parents=True)
+            with patch.object(main, "V2_COMIC_CACHE_DIR", comic_cache), patch.object(
+                main, "V2_COMIC_METADATA_DIR", metadata_cache
+            ), patch.object(
+                main, "get_story_by_id", return_value=story
+            ), patch.object(
                 main.comic_v2_cf,
                 "generate_cf_comic",
                 side_effect=RuntimeError("provider unavailable"),
+            ) as generate, patch.object(
+                main.comic_v3,
+                "generate_comic_script_v3",
+                return_value=EDITORIAL_SCRIPT,
             ), patch.object(
-                main.comic_v2,
-                "make_comic",
-                return_value=Image.new("RGB", (32, 32), "#F9D95C"),
+                main.comic_v3,
+                "select_scene_paths_v3",
+                return_value=[],
+            ), patch.object(
+                main.comic_v3,
+                "render_comic_v3",
+                side_effect=_save_editorial_test_image,
             ):
-                first = main.create_story_comic_v2("story-fallback")
-                cached = main.create_story_comic_v2("story-fallback")
+                response = main.create_story_comic_v2("story-fallback")
 
-            self.assertFalse(first.used_image_provider)
-            self.assertEqual(first.comic_url, cached.comic_url)
-            self.assertTrue((comic_cache / Path(first.comic_url).name).is_file())
+            self.assertEqual(response.style, "editorial")
+            self.assertFalse(response.used_image_provider)
+            self.assertTrue(response.comic_url.endswith("_auto.png"))
+            generate.assert_called_once()
+            self.assertTrue((comic_cache / Path(response.comic_url).name).is_file())
 
+    def test_explicit_story_styles_use_distinct_cached_image_paths(self):
+        story = {
+            "id": "story-style-cache",
+            "title": "City opens a new public library",
+            "summary": (
+                "The city opened a new public library with free reading rooms "
+                "and extended weekend hours for neighborhood residents."
+            ),
+            "link": "",
+        }
+        strip_result = SimpleNamespace(
+            image=Image.new("RGB", (32, 32), "#65B9ED"),
+            used_image_provider=False,
+            panels=[
+                SimpleNamespace(dialogue="A strip panel.", caption="A CAPTION")
+                for _ in range(4)
+            ],
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_root = Path(temp_dir) / "cache"
+            comic_cache = cache_root / "comics"
+            metadata_cache = cache_root / "metadata"
+            comic_cache.mkdir(parents=True)
+            metadata_cache.mkdir(parents=True)
+            with patch.object(main, "V2_COMIC_CACHE_DIR", comic_cache), patch.object(
+                main, "V2_COMIC_METADATA_DIR", metadata_cache
+            ), patch.object(
+                main, "get_story_by_id", return_value=story
+            ), patch.object(
+                main.comic_v2_cf,
+                "generate_cf_comic",
+                return_value=strip_result,
+            ), patch.object(
+                main.comic_v3,
+                "generate_comic_script_v3",
+                return_value=EDITORIAL_SCRIPT,
+            ), patch.object(
+                main.comic_v3,
+                "select_scene_paths_v3",
+                return_value=[],
+            ), patch.object(
+                main.comic_v3,
+                "render_comic_v3",
+                side_effect=_save_editorial_test_image,
+            ):
+                strip = main.create_story_comic_v2(
+                    "story-style-cache",
+                    style="comic_strip",
+                )
+                editorial = main.create_story_comic_v2(
+                    "story-style-cache",
+                    style="editorial",
+                )
+
+        self.assertNotEqual(strip.comic_url, editorial.comic_url)
+        self.assertTrue(strip.comic_url.endswith("_comic_strip.png"))
+        self.assertTrue(editorial.comic_url.endswith("_editorial.png"))
+        self.assertEqual(strip.style, "comic_strip")
+        self.assertEqual(editorial.style, "editorial")
 
 if __name__ == "__main__":
     unittest.main()

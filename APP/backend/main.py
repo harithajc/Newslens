@@ -4,16 +4,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import shutil
 import sys
 from pathlib import Path
 from threading import Lock
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 from uuid import uuid4
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -42,15 +43,23 @@ if str(V2_ROOT) not in sys.path:
 
 import comic as comic_v2  # noqa: E402
 import cf_comic_generator as comic_v2_cf  # noqa: E402
+import comic_v3  # noqa: E402
+
+load_dotenv()
 
 
 # ---- Request and response shapes ----
+ComicStyle = Literal["comic_strip", "editorial", "auto"]
+RenderedComicStyle = Literal["comic_strip", "editorial"]
+
+
 class ComicRequest(BaseModel):
     """Story facts accepted by the comic generator."""
 
     headline: str = Field(..., min_length=1, max_length=300)
     summary: str = Field(default="", max_length=2000)  # can be empty
     source_url: str = Field(default="", max_length=2048)
+    style: ComicStyle = "auto"
 
 
 class PanelResponse(BaseModel):
@@ -67,6 +76,7 @@ class ComicResponse(BaseModel):
 
 class V2ComicResponse(ComicResponse):
     sensitive: bool
+    style: RenderedComicStyle
 
 
 # ---- App setup ----
@@ -81,17 +91,17 @@ V2_COMIC_METADATA_DIR.mkdir(parents=True, exist_ok=True)
 REFRESH_MINUTES = 30
 generator = ComicGenerator(output_dir=OUTPUT_DIR)
 scheduler = BackgroundScheduler()
-v2_lock = Lock()  # comic.py uses one shared pen, so draw one comic at a time
+v2_lock = Lock()  # Serialize comic-strip generation and its shared cache writes.
 story_comic_cache_lock = Lock()
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="NewsLens API", version="0.1.0")
 
-# CORS lets the demo page (Live Server, port 5500) and the future React app
-# (port 5173) call this API from the browser.
+# CORS allows the local frontend and file:// demo pages to call this API.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "http://127.0.0.1:8000", "http://localhost:8000", "null",
         "http://127.0.0.1:5500", "http://localhost:5500",
         "http://127.0.0.1:5173", "http://localhost:5173",
     ],
@@ -145,14 +155,9 @@ def stop_scheduler() -> None:
 
 
 # ---- Basic routes ----
-@app.get("/")
-def root() -> Dict[str, str]:
-    return {
-        "name": "NewsLens API",
-        "health": "/health",
-        "docs": "/docs",
-        "create_comic": "POST /api/comics",
-    }
+@app.get("/", response_class=FileResponse)
+def root() -> FileResponse:
+    return FileResponse(Path(__file__).with_name("newslens_demo.html"))
 
 
 @app.get("/health")
@@ -235,68 +240,34 @@ def create_story_comic(story_id: str) -> ComicResponse:
     return make_comic(title, summary, story.get("link", ""))
 
 
-# ---- PanelPulse v2 comic generator (rule-based, local art) ----
-def make_comic_v2(headline: str, summary: str, source_url: str = "") -> V2ComicResponse:
-    """Create a comic with the rule-based PanelPulse v2 generator."""
-    with v2_lock:
-        image = comic_v2.make_comic(headline, summary, source_url)
-    filename = f"{uuid4().hex}.png"
-    try:
-        image.save(OUTPUT_DIR / filename)
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail="Unable to save comic output") from exc
-
-    panels = comic_v2.make_panels(headline, summary)
-    return V2ComicResponse(
-        comic_url=f"/comics/{filename}",
-        used_image_provider=False,
-        panels=[
-            PanelResponse(title=p["title"], caption=p["caption"], dialogue="")
-            for p in panels
-        ],
-        sensitive=comic_v2.is_sensitive(headline, summary),
-    )
-
-
-@app.post("/api/v2/comics", response_model=V2ComicResponse, status_code=201)
-def create_comic_v2(request: ComicRequest) -> V2ComicResponse:
-    """Create a v2 comic from a manual headline and summary."""
-    return make_comic_v2(request.headline, request.summary, request.source_url)
-
-
-@app.post("/api/v2/stories/{story_id}/comic", response_model=V2ComicResponse, status_code=201)
-def create_story_comic_v2(
-    story_id: str, force_refresh: bool = False
+# ---- PanelPulse v2 comic generators ----
+def _render_v2_comic(
+    headline: str,
+    summary: str,
+    source_url: str,
+    style: ComicStyle,
+    story_id: str,
+    output_path: Path,
+    comic_url: str,
+    force_refresh: bool = False,
 ) -> V2ComicResponse:
-    """Return a cached comic or generate one from a saved news story."""
-    story = get_story_by_id(story_id)
-    if story is None:
-        raise HTTPException(status_code=404, detail="Story not found")
-    title = story.get("title", "")
-    summary = story.get("summary", "")
-    source_url = story.get("link", "")
-    story_hash = hashlib.sha256(story_id.encode("utf-8")).hexdigest()
-    image_path = V2_COMIC_CACHE_DIR / f"{story_hash}.png"
-    metadata_path = V2_COMIC_METADATA_DIR / f"{story_hash}.json"
-    comic_url = f"/cached-comics/{image_path.name}"
-
-    with story_comic_cache_lock:
-        if not force_refresh:
-            cached = _load_cached_story_comic(image_path, metadata_path, comic_url)
-            if cached is not None:
-                return cached
-
+    """Render the requested style, using editorial art for automatic fallback."""
+    use_comic_strip = style == "comic_strip" or (
+        style == "auto" and is_comic_available(headline, summary)
+    )
+    if use_comic_strip:
         try:
-            result = comic_v2_cf.generate_cf_comic(
-                story_id,
-                title,
-                summary,
-                source_url,
-                cache_dir=V2_GENERATOR_CACHE_ROOT,
-                force_refresh=force_refresh,
-            )
-            result.image.save(image_path, format="PNG")
-            response = V2ComicResponse(
+            with v2_lock:
+                result = comic_v2_cf.generate_cf_comic(
+                    f"{story_id}:comic_strip",
+                    headline,
+                    summary,
+                    source_url,
+                    cache_dir=V2_GENERATOR_CACHE_ROOT,
+                    force_refresh=force_refresh,
+                )
+            result.image.save(output_path, format="PNG")
+            return V2ComicResponse(
                 comic_url=comic_url,
                 used_image_provider=result.used_image_provider,
                 panels=[
@@ -310,31 +281,114 @@ def create_story_comic_v2(
                         result.panels,
                     )
                 ],
-                sensitive=comic_v2.is_sensitive(title, summary),
+                sensitive=comic_v2.is_sensitive(headline, summary),
+                style="comic_strip",
             )
-            _save_story_comic_metadata(metadata_path, response)
-            return response
-        except Exception:
+        except Exception as exc:
             logger.exception(
-                "Cloudflare comic generation failed for story %s; using local renderer",
+                "Comic strip generation failed for story %s",
                 story_id,
             )
+            if style != "auto":
+                raise HTTPException(
+                    status_code=500,
+                    detail="Unable to generate comic strip",
+                ) from exc
+            logger.warning("Falling back to editorial comic for story %s", story_id)
 
-        fallback = make_comic_v2(title, summary, source_url)
-        try:
-            fallback_path = OUTPUT_DIR / Path(fallback.comic_url).name
-            shutil.copyfile(fallback_path, image_path)
-            cached_fallback = V2ComicResponse(
-                comic_url=comic_url,
-                used_image_provider=fallback.used_image_provider,
-                panels=fallback.panels,
-                sensitive=fallback.sensitive,
+    try:
+        script = comic_v3.generate_comic_script_v3(headline, summary, "")
+        scenes = comic_v3.select_scene_paths_v3(headline, summary, "", script)
+        comic_v3.render_comic_v3(script, scenes, output_path)
+        raw_panels = script.get("panels")
+        if not isinstance(raw_panels, list) or len(raw_panels) != 4:
+            raise ValueError("Editorial generator returned invalid panel data")
+        panel_titles = ("HOOK", "KEY FACT", "CONTEXT", "TAKEAWAY")
+        panels = []
+        for panel_title, panel in zip(panel_titles, raw_panels):
+            if not isinstance(panel, dict):
+                raise ValueError("Editorial generator returned invalid panel data")
+            dialogue = panel.get("bubble_text")
+            caption = panel.get("bottom_caption", dialogue)
+            if not isinstance(dialogue, str) or not isinstance(caption, str):
+                raise ValueError("Editorial generator returned invalid panel text")
+            panels.append(
+                PanelResponse(
+                    title=panel_title,
+                    caption=caption,
+                    dialogue=dialogue,
+                )
             )
-            _save_story_comic_metadata(metadata_path, cached_fallback)
-            return cached_fallback
-        except OSError:
-            logger.exception("Could not cache local comic for story %s", story_id)
-            return fallback
+    except Exception as exc:
+        logger.exception("Editorial comic generation failed for story %s", story_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to generate editorial comic",
+        ) from exc
+
+    return V2ComicResponse(
+        comic_url=comic_url,
+        used_image_provider=False,
+        panels=panels,
+        sensitive=comic_v2.is_sensitive(headline, summary),
+        style="editorial",
+    )
+
+
+@app.post("/api/v2/comics", response_model=V2ComicResponse, status_code=201)
+def create_comic_v2(request: ComicRequest) -> V2ComicResponse:
+    """Create a comic from a manual headline and summary."""
+    filename = f"{uuid4().hex}.png"
+    manual_id = hashlib.sha256(
+        f"{request.headline}\n{request.summary}\n{request.source_url}".encode("utf-8")
+    ).hexdigest()
+    return _render_v2_comic(
+        request.headline,
+        request.summary,
+        request.source_url,
+        request.style,
+        f"manual-{manual_id}",
+        OUTPUT_DIR / filename,
+        f"/comics/{filename}",
+    )
+
+
+@app.post("/api/v2/stories/{story_id}/comic", response_model=V2ComicResponse, status_code=201)
+def create_story_comic_v2(
+    story_id: str,
+    force_refresh: bool = False,
+    style: ComicStyle = "auto",
+) -> V2ComicResponse:
+    """Return a style-specific cached comic or generate one from a saved story."""
+    story = get_story_by_id(story_id)
+    if story is None:
+        raise HTTPException(status_code=404, detail="Story not found")
+    title = story.get("title", "")
+    summary = story.get("summary", "")
+    source_url = story.get("link", "")
+    cache_hash = hashlib.sha256(f"{story_id}:{style}".encode("utf-8")).hexdigest()
+    image_path = V2_COMIC_CACHE_DIR / f"{cache_hash}_{style}.png"
+    metadata_path = V2_COMIC_METADATA_DIR / f"{cache_hash}_{style}.json"
+    comic_url = f"/cached-comics/{image_path.name}"
+
+    with story_comic_cache_lock:
+        if not force_refresh:
+            cached = _load_cached_story_comic(image_path, metadata_path, comic_url)
+            if cached is not None:
+                return cached
+
+        response = _render_v2_comic(
+            title,
+            summary,
+            source_url,
+            style,
+            story_id,
+            image_path,
+            comic_url,
+            force_refresh,
+        )
+        _save_story_comic_metadata(metadata_path, response)
+        return response
 
 
 def _load_cached_story_comic(
@@ -354,11 +408,15 @@ def _load_cached_story_comic(
             for panel in raw_panels
         ):
             raise ValueError("Cached comic panel metadata is invalid")
+        style = payload["style"]
+        if style not in ("comic_strip", "editorial"):
+            raise ValueError("Cached comic style is invalid")
         return V2ComicResponse(
             comic_url=comic_url,
             used_image_provider=bool(payload["used_image_provider"]),
             panels=[PanelResponse(**panel) for panel in raw_panels],
             sensitive=bool(payload["sensitive"]),
+            style=style,
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         logger.warning(
@@ -375,6 +433,7 @@ def _save_story_comic_metadata(
     payload = {
         "used_image_provider": response.used_image_provider,
         "sensitive": response.sensitive,
+        "style": response.style,
         "panels": [
             {
                 "title": panel.title,
