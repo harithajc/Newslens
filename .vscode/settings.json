@@ -1,6 +1,14 @@
-{
-    "python-envs.defaultEnvManager": "ms-python.python:system",
-
+﻿{
+  "liveServer.settings.root": "/APP/backend",
+  "liveServer.settings.file": "newslens_demo.html",
+  "liveServer.settings.ignoreFiles": [
+    "**/*.png",
+    "**/*.json",
+    "**/*.db",
+    "**/*.db-journal",
+    "**/PanelPulse_v2/**",
+    "**/PanelPulse_ComicGenerator/**"
+  ],
   "python.analysis.extraPaths": [
     "./PanelPulse_ComicGenerator",
     "./PanelPulse_v2"
