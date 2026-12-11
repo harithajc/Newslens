@@ -1,7 +1,6 @@
-"""Generate vibrant, bubbly 4-panel news comics using your real robot mascot + parallel FLUX scenes."""
+"""Generate vibrant 4-panel news comics with context-matched robot poses + parallel FLUX scenes."""
 from __future__ import annotations
 
-import argparse
 import base64
 import binascii
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -40,7 +38,6 @@ CANVAS_SIZE = (
 )
 BACKGROUND_SLOTS = (0, 1, 2, 3)
 
-# Your original robot cutout settings
 MASCOT_CROP_RIGHT = 0.52
 MASCOT_SIZE = (300, 365)
 MASCOT_MOUTH = (228, 192)
@@ -52,6 +49,11 @@ KNOWN_MASCOT_NAMES = {
     "health",
     "law",
     "magnifier",
+    "mascot_excited",
+    "mascot_pointing",
+    "mascot_shocked",
+    "mascot_thinking",
+    "mascot_thumbsup",
     "money",
     "newspaper",
     "newspaper_calm",
@@ -62,51 +64,252 @@ KNOWN_MASCOT_NAMES = {
     "weather",
 }
 
+# Domain-specific poses that only appear when the story actually matches that domain
+DOMAIN_RESTRICTED_POSES = {
+    "health",
+    "law",
+    "money",
+    "school",
+    "sports",
+    "transport",
+    "warning",
+    "weather",
+}
+
+# Each entry: (topic_key, matching_mascot_pose, keywords, main_subject_visual, backdrop_setting, closer_line)
 TOPIC_SCENES = {
+    "warning": (
+        "warning",
+        "warning",
+        (
+            "accident",
+            "crash",
+            "fire",
+            "blast",
+            "earthquake",
+            "avalanche",
+            "landslide",
+            "rockslide",
+            "alert",
+            "safety",
+            "rescue",
+            "emergency",
+            "danger",
+            "warning",
+        ),
+        "an illuminated warning sign, rescue snowplow machinery, and a bright golden safety shield",
+        "a dramatic snow-covered mountain highway with safety beacons under clear daylight",
+        "Staying alert and following safety advisories helps protect everyone!",
+    ),
+    "cinema": (
+        "cinema",
+        "checkmark",
+        (
+            "film",
+            "films",
+            "movie",
+            "movies",
+            "actor",
+            "actress",
+            "director",
+            "sci-fi",
+            "science-fiction",
+            "hollywood",
+            "bollywood",
+            "cinema",
+            "trailer",
+            "series",
+            "netflix",
+            "a24",
+            "filming",
+            "oscar",
+        ),
+        "a professional cinema camera on a tripod, a movie clapperboard, and glowing studio spotlights",
+        "a futuristic sci-fi movie studio soundstage with starry backdrop, lighting rigs, and film reels",
+        "Movie fans can look forward to this upcoming release!",
+    ),
+    "wildlife": (
+        "wildlife",
+        "weather",
+        (
+            "tiger",
+            "tigers",
+            "leopard",
+            "elephant",
+            "wildlife",
+            "forest",
+            "sanctuary",
+            "zoo",
+            "bear",
+            "lion",
+            "deer",
+            "animal",
+            "tranquilliser",
+            "poaching",
+        ),
+        "a majestic orange Bengal tiger with black stripes walking through tall jungle grass",
+        "lush green forest trees, dense foliage, and dappled sunlight in a wildlife reserve",
+        "Protecting wildlife keeps our ecosystems thriving!",
+    ),
+    "music": (
+        "music",
+        "checkmark",
+        (
+            "singer",
+            "singers",
+            "concert",
+            "music",
+            "musical",
+            "song",
+            "songs",
+            "album",
+            "vocalist",
+            "band",
+            "stage",
+            "choir",
+            "rapper",
+            "melody",
+            "guitar",
+            "musician",
+        ),
+        "a vintage silver microphone on a stand, an electric guitar, and floating golden musical notes",
+        "a vibrant concert stage with purple and gold spotlights, giant speakers, and velvet curtains",
+        "Live music continues to bring audiences together!",
+    ),
+    "literature": (
+        "literature",
+        "school",
+        (
+            "quote",
+            "quotes",
+            "literature",
+            "author",
+            "writer",
+            "book",
+            "books",
+            "novel",
+            "poem",
+            "poetry",
+            "essay",
+            "philosophy",
+            "wisdom",
+            "baldwin",
+            "storyteller",
+        ),
+        "open vintage hardcover books, a warm glowing brass desk lamp, and floating golden pages",
+        "a cozy warm wooden library with tall bookshelves and soft sunlit windows",
+        "A timeless thought worth reflecting on today!",
+    ),
+    "society": (
+        "society",
+        "closing_calm",
+        (
+            "kindness",
+            "compassion",
+            "peace",
+            "peaceful",
+            "humanity",
+            "harmony",
+            "empathy",
+            "community",
+            "charity",
+            "volunteer",
+            "together",
+            "rebuilding",
+            "social",
+            "love",
+        ),
+        "newly planted green saplings, glowing warm lanterns, and colorful community benches",
+        "a sunny green community park with blooming flowers, stone pathways, and golden sunlight",
+        "Small acts of kindness can spark real change!",
+    ),
+    "space": (
+        "space",
+        "transport",
+        ("isro", "nasa", "rocket", "satellite", "space", "moon", "mars", "orbit", "astronaut", "telescope"),
+        "a sleek white-and-orange space rocket launching with glowing golden thrusters and a satellite",
+        "a starry deep-blue night sky above a coastal launchpad with glowing clouds",
+        "Another exciting leap forward in space exploration!",
+    ),
+    "politics": (
+        "politics",
+        "law",
+        ("minister", "parliament", "election", "government", "policy", "bill", "cabinet", "pm", "cm", "summit"),
+        "a grand domed parliament building with fluttering flags and an official podium",
+        "a bright sunlit civic avenue lined with trees and classical government architecture",
+        "Policy decisions like this shape what comes next!",
+    ),
+    "environment": (
+        "environment",
+        "weather",
+        ("environment", "nature", "tree", "trees", "pollution", "river", "lake", "green", "solar", "earth"),
+        "lush green saplings, clean sparkling river water, and bright blue solar panels",
+        "a sunlit green valley with hills, clean blue skies, and blooming wildflowers",
+        "Every green step helps build a cleaner tomorrow!",
+    ),
     "health": (
+        "health",
         "health",
         ("health", "hospital", "doctor", "vaccine", "patient", "medical", "fitness", "psychology", "mental"),
         "a glowing turquoise wellness monitor, colorful heart-and-mind icons, and medical kit",
+        "a bright clean modern clinic room with warm sunlight and green plants",
+        "Good health habits make a lasting difference!",
     ),
     "weather": (
         "weather",
-        ("rain", "flood", "storm", "weather", "monsoon", "heat", "climate"),
-        "a bright red umbrella, fluffy clouds, golden sun, and colorful weather radar screen",
+        "weather",
+        ("rain", "flood", "storm", "weather", "monsoon", "heat", "climate", "cyclone"),
+        "a bright red umbrella, dramatic rain clouds, golden sun, and weather radar screen",
+        "a colorful outdoor town street under dramatic sky clouds and weather beams",
+        "Keep an eye on the forecast and stay prepared!",
     ),
     "school": (
         "school",
+        "school",
         ("school", "college", "student", "university", "exam", "education", "study", "children", "parents"),
         "vibrant stacked textbooks, a sleek laptop, and a golden graduation cap",
+        "a bright colorful school classroom and sunny campus courtyard",
+        "Students and educators are watching this closely!",
     ),
     "law": (
         "law",
-        ("court", "judge", "verdict", "ruling", "law", "legal", "supreme", "property", "road", "rights"),
-        "gleaming golden scales of justice beside colorful suburban houses and a tree-lined street",
+        "law",
+        ("court", "judge", "verdict", "ruling", "law", "legal", "supreme", "property", "rights"),
+        "gleaming golden scales of justice, a wooden gavel, and official law books",
+        "a warm wooden courtroom interior with tall pillars and sunny windows",
+        "Legal clarity shapes how rules work for everyone!",
     ),
     "sports": (
         "sports",
-        ("cricket", "match", "tournament", "goal", "medal", "olympic", "stadium", "game"),
-        "a gleaming golden championship trophy, confetti, and a vibrant stadium scoreboard",
+        "sports",
+        ("cricket", "ipl", "wicket", "batsman", "bowler", "bcci", "football", "tournament", "goal", "medal", "olympic", "athlete"),
+        "a gleaming golden championship trophy, cricket bat and ball, and stadium scoreboard",
+        "a sunny green sports stadium with bright floodlights and vibrant stands",
+        "Fans are cheering to see what happens next!",
     ),
     "battery": (
         "battery",
-        ("battery", "charging", "electric car", "electric vehicle", "ev", "tech", "ai", "phone", "apple", "microsoft"),
-        "a giant glowing cobalt-blue futuristic smartphone, holographic spark icons, and colorful tech chips",
+        "checkmark",
+        ("battery", "charging", "electric car", "electric vehicle", "ev", "tech", "ai", "phone", "apple", "microsoft", "app"),
+        "a sleek futuristic electric vehicle and glowing holographic circuit icons",
+        "a bright colorful modern innovation lab with clean glass walls and daylight",
+        "Technology keeps evolving faster than ever!",
     ),
     "money": (
         "money",
-        ("price", "rupee", "inflation", "economy", "tax", "debt", "market", "bank", "rbi", "budget"),
-        "a glossy pink piggy bank, stacked shiny gold coins, and a bright emerald rising arrow chart",
+        "money",
+        ("price", "rupee", "inflation", "economy", "tax", "debt", "market", "bank", "rbi", "budget", "box office"),
+        "a glossy pink piggy bank, stacked shiny gold coins, and a bright emerald rising arrow",
+        "a bright colorful financial district plaza with modern buildings and clear blue sky",
+        "Smart planning helps navigate every economic shift!",
     ),
     "transport": (
         "transport",
-        ("flight", "train", "metro", "airport", "traffic", "highway", "rail"),
-        "a sleek bright-red-and-blue modern metro train and colorful city map pin",
-    ),
-    "warning": (
-        "warning",
-        ("accident", "crash", "fire", "blast", "earthquake", "alert", "safety"),
-        "an illuminated colorful city map board and bright golden safety shield",
+        "transport",
+        ("flight", "train", "metro", "airport", "traffic", "highway", "road", "rail", "bus"),
+        "a sleek bright-red-and-blue modern metro train and colorful city route sign",
+        "a sunny modern transit station with tracks, platform canopy, and city skyline",
+        "Smoother travel makes daily commutes much easier!",
     ),
 }
 
@@ -123,6 +326,7 @@ class Panel:
     dialogue: str
     prompt: str
     caption: Optional[str] = None
+    pose_hint: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -134,7 +338,7 @@ class ComicResult:
 
 
 class CloudflareComicGenerator:
-    """Render a vibrant 4-panel comic with your real robot mascot + parallel FLUX scenes."""
+    """Render a vibrant 4-panel comic with context-matched robot poses + parallel FLUX scenes."""
 
     def __init__(
         self,
@@ -172,7 +376,7 @@ class CloudflareComicGenerator:
 
         clean_summary = _clean_text(summary)
         story_key = hashlib.sha256(
-            f"my-robot-vibrant-v8:{story_id}".encode("utf-8")
+            f"my-robot-vibrant-v15:{story_id}".encode("utf-8")
         ).hexdigest()
 
         panels = _build_panels(clean_headline, clean_summary)
@@ -194,13 +398,15 @@ class CloudflareComicGenerator:
                 self._save_story_copy(story_key, generated_copy)
 
         generated_banner = None
+        pose_hints: list[str] = []
         if generated_copy is not None:
-            dialogues, scene_prompts, captions, generated_banner = generated_copy
+            dialogues, scene_prompts, captions, generated_banner, pose_hints = generated_copy
             panels = [
                 Panel(
                     dialogue=dialogues[index],
                     prompt=scene_prompts[index] if scene_prompts[index] else panel.prompt,
                     caption=captions.get(index, panel.caption),
+                    pose_hint=pose_hints[index] if len(pose_hints) > index else None,
                 )
                 for index, panel in enumerate(panels)
             ]
@@ -210,6 +416,7 @@ class CloudflareComicGenerator:
             force_refresh=force_refresh,
             headline=clean_headline,
             summary=clean_summary,
+            pose_hints=[p.pose_hint or "" for p in panels],
         )
 
         def _fetch_panel(index_and_panel: tuple[int, Panel]) -> tuple[Image.Image, bool]:
@@ -295,7 +502,7 @@ class CloudflareComicGenerator:
 
     def _cached_story_copy(
         self, story_key: str, headline: str, summary: str
-    ) -> Optional[tuple[list[str], list[str], dict[int, str], Optional[str]]]:
+    ) -> Optional[tuple[list[str], list[str], dict[int, str], Optional[str], list[str]]]:
         path = self.cache_dir / story_key / "story_copy.json"
         if not path.is_file():
             return None
@@ -308,9 +515,9 @@ class CloudflareComicGenerator:
     def _save_story_copy(
         self,
         story_key: str,
-        story_copy: tuple[list[str], list[str], dict[int, str], Optional[str]],
+        story_copy: tuple[list[str], list[str], dict[int, str], Optional[str], list[str]],
     ) -> None:
-        panels, scenes, captions, banner = story_copy
+        panels, scenes, captions, banner, poses = story_copy
         folder = self.cache_dir / story_key
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "story_copy.json").write_text(
@@ -319,6 +526,7 @@ class CloudflareComicGenerator:
                     "panels": panels,
                     "scenes": scenes,
                     "banner": banner,
+                    "poses": poses,
                     "captions": [captions.get(1, ""), captions.get(3, "")],
                 },
                 ensure_ascii=False,
@@ -331,9 +539,15 @@ class CloudflareComicGenerator:
         force_refresh: bool = False,
         headline: str = "",
         summary: str = "",
+        pose_hints: Optional[list[str]] = None,
     ) -> list[Image.Image]:
         cutout_dir = self.cache_dir / "mascot_cutouts"
-        source_paths = _mascot_source_paths(self.scene_art_dir, headline, summary)
+        source_paths = _select_semantic_poses(
+            self.scene_art_dir,
+            headline=headline,
+            summary=summary,
+            pose_hints=pose_hints or [],
+        )
         cutouts = []
         for panel_index in range(4):
             source_path = source_paths[panel_index % len(source_paths)]
@@ -341,6 +555,8 @@ class CloudflareComicGenerator:
             cache_identity = relative_path
             if source_path.stem.casefold() == "magnifier":
                 cache_identity += "|lens-fill-e3f6ff-v1"
+            elif source_path.stem.casefold().startswith("mascot_"):
+                cache_identity += "|standalone-v2"
             source_key = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()[:12]
             cache_path = cutout_dir / f"{source_path.stem}_{source_key}_artwork_clean.png"
             cutout = None
@@ -358,7 +574,7 @@ class CloudflareComicGenerator:
         return cutouts
 
 
-# ---- Your Actual Robot Mascot Loader ----
+# ---- Semantic Robot Mascot Casting (Context-Matched, Uses New mascot_* Poses First) ----
 def _discover_mascot_poses(scene_art_dir: Path) -> list[Path]:
     if not scene_art_dir.is_dir():
         return []
@@ -375,7 +591,7 @@ def _discover_mascot_poses(scene_art_dir: Path) -> list[Path]:
         stem = path.stem.casefold()
         is_mascot = (
             stem in KNOWN_MASCOT_NAMES
-            or stem.startswith("pose_")
+            or stem.startswith(("pose_", "mascot_"))
             or len(parts) == 1
             or any(
                 marker in part
@@ -389,12 +605,36 @@ def _discover_mascot_poses(scene_art_dir: Path) -> list[Path]:
     return mascot_poses
 
 
-def _mascot_source_paths(
-    scene_art_dir: Path, headline: str = "", summary: str = ""
+def _matching_domain_poses(headline: str, summary: str) -> set[str]:
+    """Return every domain-specific pose genuinely supported by the story text."""
+    lowered = f"{headline} {summary}".casefold()
+    allowed: set[str] = set()
+    for _, pose_name, words, _, _, _ in TOPIC_SCENES.values():
+        if pose_name in DOMAIN_RESTRICTED_POSES:
+            if any(re.search(r"\b" + re.escape(w) + r"s?\b", lowered) for w in words):
+                allowed.add(pose_name)
+    return allowed
+
+
+def _select_semantic_poses(
+    scene_art_dir: Path,
+    headline: str = "",
+    summary: str = "",
+    pose_hints: Optional[list[str]] = None,
 ) -> list[Path]:
+    """Select 4 distinct robot poses that meaningfully fit the story's narrative arc and topic."""
     pose_paths = _discover_mascot_poses(scene_art_dir)
     if not pose_paths:
         raise FileNotFoundError(f"No robot mascot artwork found under {scene_art_dir}")
+
+    standalone_pngs = [
+        path
+        for path in pose_paths
+        if path.stem.casefold().startswith("mascot_")
+        and path.suffix.casefold() == ".png"
+    ]
+    if len(standalone_pngs) >= 4:
+        pose_paths = standalone_pngs
 
     named_poses = {path.stem.casefold(): path for path in pose_paths}
     if any(path.stem.casefold().startswith("pose_") for path in pose_paths):
@@ -404,45 +644,115 @@ def _mascot_source_paths(
         )
         return [generic_poses[index % len(generic_poses)] for index in range(4)]
 
-    topic = _topic_info(f"{headline} {summary}")[0]
-    panel_three_prefs = (
-        (topic, "checkmark", "health") if topic != "magnifier" else ("checkmark", "health")
-    )
-    panel_preferences = (
-        ("newspaper",),
-        ("magnifier",),
-        panel_three_prefs,
-        ("closing_calm",),
-    )
-    selected = []
-    for panel_index, preferred_names in enumerate(panel_preferences):
-        source = next(
+    topic_key, primary_pose, _, _, _ = _topic_info(headline, summary)
+    allowed_domains = _matching_domain_poses(headline, summary)
+
+    # Prioritizes your new standalone mascot_* poses while falling back cleanly to existing sprites
+    if topic_key == "warning" or "warning" in allowed_domains:
+        secondary_domain = next(
+            (p for p in ("transport", "weather", "health", "law") if p in allowed_domains),
+            "mascot_thinking",
+        )
+        default_arc = (
+            ("mascot_shocked", "warning", "newspaper"),
+            ("mascot_thinking", "magnifier", "newspaper_calm"),
+            (secondary_domain, "mascot_pointing", "checkmark", "newspaper_calm"),
+            ("closing_calm", "mascot_thumbsup", "checkmark"),
+        )
+    elif topic_key in {"literature", "society"}:
+        default_arc = (
+            ("mascot_pointing", "newspaper_calm", "newspaper"),
+            ("mascot_thinking", "school", "magnifier"),
+            ("mascot_excited", "checkmark", "newspaper"),
+            ("mascot_thumbsup", "closing_calm", "newspaper_calm"),
+        )
+    elif topic_key in {"cinema", "music", "battery"}:
+        secondary_domain = next(
+            (p for p in ("money", "transport", "school") if p in allowed_domains),
+            "mascot_excited",
+        )
+        default_arc = (
+            ("mascot_pointing", "newspaper", "newspaper_calm"),
+            ("mascot_thinking", "magnifier", "newspaper_calm"),
+            (secondary_domain, "mascot_excited", "checkmark"),
+            ("mascot_thumbsup", "checkmark", "closing_calm"),
+        )
+    else:
+        default_arc = (
+            ("mascot_pointing", "newspaper", "newspaper_calm"),
+            ("mascot_thinking", "magnifier", "newspaper_calm"),
+            (primary_pose, "mascot_excited", "checkmark"),
+            ("mascot_thumbsup", "closing_calm", "checkmark"),
+        )
+
+    selected: list[Path] = []
+    for panel_index in range(4):
+        candidates: list[str] = []
+
+        # 1. Consider Llama's panel-specific pose suggestion if it is domain-safe for this story
+        if pose_hints and panel_index < len(pose_hints):
+            hint = pose_hints[panel_index].strip().casefold()
+            if hint in named_poses:
+                is_safe_domain = (
+                    hint not in DOMAIN_RESTRICTED_POSES or hint in allowed_domains
+                )
+                if is_safe_domain:
+                    candidates.append(hint)
+
+        # 2. Fall back to the deterministic narrative arc for this panel
+        candidates.extend(
+            name
+            for name in default_arc[panel_index]
+            if name not in DOMAIN_RESTRICTED_POSES or name in allowed_domains
+        )
+
+        chosen = next(
             (
                 named_poses[name]
-                for name in preferred_names
+                for name in candidates
                 if name in named_poses and named_poses[name] not in selected
             ),
             None,
         )
-        if source is None:
-            later_names = {
-                name
-                for later_prefs in panel_preferences[panel_index + 1 :]
-                for name in later_prefs
-            }
-            source = next(
+        if chosen is None:
+            neutral_fallbacks = (
+                "mascot_pointing",
+                "mascot_thinking",
+                "mascot_excited",
+                "mascot_thumbsup",
+                "mascot_shocked",
+                "newspaper",
+                "magnifier",
+                "checkmark",
+                "closing_calm",
+                "newspaper_calm",
+            )
+            chosen = next(
                 (
-                    p for p in pose_paths
-                    if p not in selected and p.stem.casefold() not in later_names
+                    named_poses[name]
+                    for name in neutral_fallbacks
+                    if name in named_poses
+                    and name not in DOMAIN_RESTRICTED_POSES
+                    and named_poses[name] not in selected
                 ),
                 None,
             )
-        if source is None:
-            source = next(
-                (p for p in pose_paths if p not in selected),
-                pose_paths[len(selected) % len(pose_paths)],
-            )
-        selected.append(source)
+            if chosen is None:
+                chosen = next(
+                    (
+                        path
+                        for path in pose_paths
+                        if path.stem.casefold() not in DOMAIN_RESTRICTED_POSES
+                        or path.stem.casefold() in allowed_domains
+                    ),
+                    None,
+                )
+            if chosen is None:
+                raise ValueError(
+                    "No story-safe mascot pose is available for this story"
+                )
+        selected.append(chosen)
+
     return selected
 
 
@@ -450,9 +760,9 @@ def _remove_corner_background(image: Image.Image, threshold: int = 48) -> Image.
     image = image.convert("RGBA")
     width, height = image.size
     edge_points = []
-    for x in range(0, width, 48):
+    for x in range(0, width, 32):
         edge_points.extend(((x, 0), (x, height - 1)))
-    for y in range(0, height, 48):
+    for y in range(0, height, 32):
         edge_points.extend(((0, y), (width - 1, y)))
     for point in edge_points:
         if image.getpixel(point)[3] != 0:
@@ -471,16 +781,69 @@ def _fill_magnifier_lens(image: Image.Image) -> None:
     ImageDraw.Draw(image).ellipse(lens_box, fill="#E3F6FF")
 
 
+def _remove_standalone_background(image: Image.Image) -> Image.Image:
+    rgb_image = image.convert("RGB")
+    width, height = rgb_image.size
+    ink_mask = (
+        rgb_image.convert("L")
+        .point(lambda pixel: 0 if pixel < 110 else 255)
+        .filter(ImageFilter.MinFilter(3))
+    )
+    rgb_pixels = rgb_image.load()
+    ink_pixels = ink_mask.load()
+    flood_image = rgb_image.copy()
+    flood_pixels = flood_image.load()
+
+    for y in range(height):
+        for x in range(width):
+            if ink_pixels[x, y] == 0:
+                flood_pixels[x, y] = (0, 0, 0)
+
+    background_marker = (1, 0, 1)
+    edge_points = []
+    for x in range(0, width, 16):
+        edge_points.extend(((x, 0), (x, height - 1)))
+    for y in range(0, height, 16):
+        edge_points.extend(((0, y), (width - 1, y)))
+
+    for point in edge_points:
+        red, green, blue = rgb_pixels[point]
+        if red > 215 and green > 215 and blue > 215 and ink_pixels[point] != 0:
+            ImageDraw.floodfill(
+                flood_image, point, background_marker, thresh=28
+            )
+
+    alpha = Image.new("L", (width, height), 255)
+    alpha_pixels = alpha.load()
+    for y in range(height):
+        for x in range(width):
+            if flood_pixels[x, y] == background_marker:
+                alpha_pixels[x, y] = 0
+
+    result = rgb_image.convert("RGBA")
+    result.putalpha(alpha)
+    return result
+
+
 def _extract_mascot_cutout(source_path: Path) -> Image.Image:
     with Image.open(source_path) as source:
-        image_source = source.convert("RGB")
-        is_magnifier = source_path.stem.casefold() == "magnifier"
-        if is_magnifier:
-            _fill_magnifier_lens(image_source)
-        crop_right = 0.58 if is_magnifier else MASCOT_CROP_RIGHT
-        right = int(source.width * crop_right)
-        cropped = image_source.crop((0, 0, right, source.height))
-        image = _remove_corner_background(cropped)
+        stem = source_path.stem.casefold()
+        # Standalone mascot_*.png files are centered full-body sprites (skip the 52% left crop)
+        if stem.startswith("mascot_"):
+            source_rgba = source.convert("RGBA")
+            if source_rgba.getchannel("A").getextrema()[0] < 255:
+                image = source_rgba
+            else:
+                image = _remove_standalone_background(source)
+        else:
+            image_source = source.convert("RGB")
+            is_magnifier = stem == "magnifier"
+            if is_magnifier:
+                _fill_magnifier_lens(image_source)
+            crop_right = 0.58 if is_magnifier else MASCOT_CROP_RIGHT
+            right = int(source.width * crop_right)
+            cropped = image_source.crop((0, 0, right, source.height))
+            image = _remove_corner_background(cropped)
     alpha = image.getchannel("A")
     alpha = alpha.filter(ImageFilter.MinFilter(3)).filter(
         ImageFilter.GaussianBlur(radius=0.4)
@@ -492,57 +855,92 @@ def _extract_mascot_cutout(source_path: Path) -> Image.Image:
     return image.crop(bounds)
 
 
-# ---- Vibrant Story Scene Prompts (NO robots in FLUX, rich saturated colors) ----
+# ---- Story-Matched Visual Scene Prompts ----
 def _clean_text(value: str) -> str:
     text = html.unescape(value or "")
     text = re.sub(r"<[^>]*>", " ", text)
     return " ".join(text.split())
 
 
-def _topic_info(text: str) -> tuple[str, str]:
-    lowered = text.casefold()
-    best_name = "magnifier"
-    best_prop = "a colorful glowing news tablet, floating charts, and bright sparkle icons"
+def _dynamic_fallback_visuals(headline: str) -> tuple[str, str, str]:
+    stop = {
+        "a", "an", "the", "of", "in", "on", "to", "for", "with", "by", "at",
+        "from", "as", "is", "are", "was", "were", "and", "or", "but", "how",
+        "why", "what", "when", "where", "who", "says", "said", "day", "new",
+    }
+    keywords = [
+        w.strip(".,:;!?()[]{}\"'")
+        for w in headline.split()
+        if len(w.strip(".,:;!?()[]{}\"'")) > 2
+        and w.strip(".,:;!?()[]{}\"'").casefold() not in stop
+    ]
+    topic_phrase = " ".join(keywords[:4]) or "breaking news"
+    prop = f"a giant glowing golden globe, a vintage press microphone, and symbolic props representing {topic_phrase}"
+    setting = "a colorful modern broadcast studio and sunlit city skyline with trees and clear blue sky"
+    closer = "Follow along as more details on this story emerge!"
+    return prop, setting, closer
+
+
+def _topic_info(headline: str, summary: str = "") -> tuple[str, str, str, str, str]:
+    lowered = f"{headline} {summary}".casefold()
+    best_topic = ""
+    best_pose = ""
+    best_prop = ""
+    best_setting = ""
+    best_closer = ""
     best_score = 0
-    for name, words, prop in TOPIC_SCENES.values():
+    for topic_key, pose_name, words, prop, setting, closer in TOPIC_SCENES.values():
         score = sum(
             len(re.findall(r"\b" + re.escape(word) + r"s?\b", lowered))
             for word in words
         )
         if score > best_score:
-            best_name, best_prop, best_score = name, prop, score
-    return best_name, best_prop
+            best_topic, best_pose, best_prop, best_setting, best_closer, best_score = (
+                topic_key,
+                pose_name,
+                prop,
+                setting,
+                closer,
+                score,
+            )
+    if best_score > 0:
+        return best_topic, best_pose, best_prop, best_setting, best_closer
+
+    prop, setting, closer = _dynamic_fallback_visuals(headline)
+    return "general", "checkmark", prop, setting, closer
 
 
-def _wrap_vibrant_scene_prompt(prop_description: str, panel_index: int) -> str:
-    if panel_index == 0:
-        setting = (
-            f"vibrant colorful sunny cartoon city street with coral-pink and teal buildings, lush green trees, "
-            f"bright azure blue sky, golden sidewalk, and {prop_description} prominently featured on the lower-right side"
-        )
-    elif panel_index == 1:
-        setting = (
-            f"rich bright turquoise and sky-blue radial sunburst cartoon studio background with playful floating clouds "
-            f"and a large bold colorful cartoon illustration of {prop_description} on the lower-right side"
-        )
-    elif panel_index == 2:
-        setting = (
-            f"warm rich golden-yellow and tangerine sunburst cartoon studio background with a cheerful cartoon college student "
-            f"in a bright teal hoodie standing in the lower-right pointing happily at {prop_description}"
-        )
-    else:
-        setting = (
-            "lively vibrant sunny cartoon neighborhood plaza with warm orange shop awnings, bright blue sky, green trees, "
-            "and a cheerful diverse group of smiling young students waving together in the lower-right background"
-        )
-
+def _format_flux_scene(scene_core: str) -> str:
     return (
-        "Vibrant colorful 2D cartoon webcomic illustration, rich saturated colors, bold clean black ink outlines, "
-        "cheerful Pixar-inspired cel-shaded palette, bright daylight, "
-        "left foreground kept clear and open, NO robots, NO androids, NO speech bubbles, "
-        "NO text, NO words, NO letters, NO numbers, NO watermarks; "
-        + setting
+        f"Vibrant 2D editorial cartoon illustration of {scene_core}, "
+        "clean scenic environment with soft depth and atmospheric lighting, "
+        "such as a sunlit landscape, warm interior, or softly lit stage, "
+        "balanced composition with details kept small in the middle or background, "
+        "no oversized foreground subjects, NO foreground animals, birds, branches, crowds, or giant objects, "
+        "bold clean black ink outlines, "
+        "warm expressive Pixar-inspired colors, no people, no human faces, no portraits, "
+        "no characters, no robots, no charts, no speech bubbles, no text, no signage, no letters"
     )
+
+
+def _wrap_vibrant_scene_prompt(
+    prop_description: str,
+    panel_index: int,
+    setting_description: str = "",
+) -> str:
+    base_setting = (
+        setting_description
+        or "a warm sunlit scenic park with lush trees, pathway, and clear blue sky"
+    )
+    if panel_index == 0:
+        core = f"a wide establishing view of {base_setting} with {prop_description} on the lower-right side"
+    elif panel_index == 1:
+        core = f"a detailed close-up illustration of {prop_description} on the right side inside {base_setting}"
+    elif panel_index == 2:
+        core = f"dramatic spotlight angle of {prop_description} glowing on the right side inside {base_setting}"
+    else:
+        core = f"a warm golden-hour sunset scene of {base_setting} with {prop_description} on the right side"
+    return _format_flux_scene(core)
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -557,7 +955,6 @@ def _clamp_complete_sentence(text: str, max_words: int = 12) -> str:
     cleaned = _clean_text(text).rstrip(".!?")
     words = cleaned.split()
     if len(words) > max_words:
-        # Prefer cutting at a natural clause boundary if one fits
         clauses = re.split(
             r"[,;:]\s+|\s+(?:which|while|where|because)\s+",
             cleaned,
@@ -585,6 +982,7 @@ def _build_panels(headline: str, summary: str) -> list[Panel]:
         s for s in _split_sentences(summary)
         if s.casefold().rstrip(".!") != headline.casefold().rstrip(".!")
     ]
+    _, _, prop_desc, setting_desc, closer_bubble = _topic_info(headline, summary)
     hook = _clamp_complete_sentence(headline, max_words=11)
     core_fact = _clamp_complete_sentence(
         sentences[0] if sentences else headline,
@@ -592,17 +990,15 @@ def _build_panels(headline: str, summary: str) -> list[Panel]:
     )
     impact_source = sentences[1] if len(sentences) > 1 else (sentences[0] if sentences else headline)
     key_impact = _clamp_complete_sentence(impact_source, max_words=12)
-    closer_bubble = "Stay tuned as this big story unfolds!"
     footer_question = _clean_closing_question(headline)
 
     story_lines = (hook, core_fact, key_impact, closer_bubble)
-    _, prop_desc = _topic_info(f"{headline} {summary}")
-    panel_two_footer = "KEY FACT FROM THE STORY."
+    panel_two_footer = "KEY INSIGHT FROM THE STORY."
 
     return [
         Panel(
             dialogue=story_lines[index],
-            prompt=_wrap_vibrant_scene_prompt(prop_desc, index),
+            prompt=_wrap_vibrant_scene_prompt(prop_desc, index, setting_desc),
             caption=(
                 panel_two_footer
                 if index == 1
@@ -619,7 +1015,19 @@ def _clean_closing_question(headline: str) -> str:
     def has_word(*words: str) -> bool:
         return any(re.search(r"\b" + re.escape(w) + r"\b", lowered) for w in words)
 
-    if has_word("court", "judge", "ruling", "verdict", "road", "property", "law"):
+    if has_word("avalanche", "landslide", "earthquake", "flood", "rescue", "safety"):
+        return "HOW CAN WE IMPROVE MOUNTAIN ROAD SAFETY?"
+    if has_word("film", "movie", "actor", "actress", "director", "sci-fi", "cinema", "a24"):
+        return "ARE YOU EXCITED FOR THIS MOVIE?"
+    if has_word("quote", "literature", "author", "book", "novel", "poem", "wisdom", "baldwin"):
+        return "HOW DOES THIS QUOTE RESONATE WITH YOU?"
+    if has_word("kindness", "compassion", "peace", "humanity", "harmony", "empathy", "community"):
+        return "HOW CAN WE SPREAD MORE KINDNESS TODAY?"
+    if has_word("tiger", "leopard", "elephant", "wildlife", "forest", "sanctuary"):
+        return "HOW CAN WE PROTECT WILDLIFE SAFELY?"
+    if has_word("singer", "concert", "music", "song", "album", "vocalist", "band"):
+        return "WHO IS YOUR FAVORITE LIVE ARTIST?"
+    if has_word("court", "judge", "ruling", "verdict", "property", "law"):
         return "HOW WOULD THIS RULING AFFECT YOU?"
     if has_word("ai", "tech", "phone", "apple", "google", "microsoft", "app", "gadget"):
         return "SHOULD AI HAVE STRICTER LIMITS?"
@@ -627,9 +1035,7 @@ def _clean_closing_question(headline: str) -> str:
         return "HOW WILL THIS IMPACT YOUR WALLET?"
     if has_word("student", "exam", "college", "school", "university"):
         return "WHAT DO STUDENTS THINK ABOUT THIS?"
-    if has_word("children", "parents", "family", "psychology", "kids", "mental"):
-        return "DO YOU AGREE WITH THIS ADVICE?"
-    if has_word("cricket", "match", "olympic", "medal", "tournament"):
+    if has_word("cricket", "ipl", "match", "olympic", "medal", "tournament"):
         return "CAN THEY KEEP THIS MOMENTUM GOING?"
     return "WHAT DO YOU THINK ABOUT THIS?"
 
@@ -639,67 +1045,56 @@ def _generate_story_copy(
     summary: str,
     account_id: Optional[str],
     api_token: Optional[str],
-) -> Optional[tuple[list[str], list[str], dict[int, str], Optional[str]]]:
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key and not (account_id and api_token):
+) -> Optional[tuple[list[str], list[str], dict[int, str], Optional[str], list[str]]]:
+    if not (account_id and api_token):
         return None
 
     prompt = (
-        "Write a fun, super crisp 4-panel webcomic script for college students and young readers.\n"
-        "STRICT LENGTH RULE: Every panel dialogue MUST be a COMPLETE sentence of 6 to 11 words only.\n"
-        "- Panel 1: Catchy conversational hook (6-10 words).\n"
-        "- Panel 2: Main fact in plain everyday words (6-11 words).\n"
-        "- Panel 3: Why it matters or key impact (6-11 words).\n"
-        "- Panel 4: Upbeat closing note (6-10 words, NOT a question).\n"
-        "Also return:\n"
-        "- 'scenes': 4 short colorful cartoon object/prop descriptions (5-12 words each, NO robots) "
-        "to show on the right side of each panel (e.g. 'giant glowing blue AI safety shield and warning sign').\n"
-        "- 'captions': 2 short uppercase bottom-right footer lines (3-5 words each): "
-        "[Panel 2 short milestone/fact that does NOT repeat Panel 2's opening words, Panel 4 fun reader question].\n"
-        "- 'banner': A punchy 4-6 word pill title like 'TECH IN 4 PANELS: AI SAFETY WARNING!'.\n"
-        "Return raw JSON only with keys: panels, scenes, captions, banner.\n"
+        "Turn this news story into a crisp 4-panel webcomic script.\n"
+        "STRICT RULES:\n"
+        "- 'panels': array of 4 complete sentences (6-11 words each):\n"
+        "  1) Catchy conversational hook\n"
+        "  2) Main fact in plain everyday words\n"
+        "  3) Key detail or why it matters\n"
+        "  4) Specific upbeat takeaway (NOT a question, generic lines avoided)\n"
+        "- 'poses': array of 4 DISTINCT robot pose names chosen ONLY from this list that genuinely fit each panel's topic and mood:\n"
+        "  ['mascot_pointing', 'mascot_thinking', 'mascot_shocked', 'mascot_excited', 'mascot_thumbsup', 'newspaper', 'newspaper_calm', 'magnifier', 'checkmark', 'closing_calm', 'health', 'law', 'money', 'school', 'sports', 'transport', 'warning', 'weather']\n"
+        "  (Only pick 'sports', 'health', 'law', 'money', 'school', 'transport', 'warning', or 'weather' when the story is actually about that topic!)\n"
+        "- 'scenes': array of 4 DIFFERENT concrete visual object/animal/setting descriptions (8-14 words each).\n"
+        "  Use clean soft-depth scenic environments and atmospheric settings, such as sunlit landscapes, warm interiors, or stage lighting.\n"
+        "  CRITICAL: NO foreground animals, birds, branches, crowds, or giant objects; scenes must contain zero people or human figures!\n"
+        "- 'captions': array of 2 short uppercase footer strings (3-5 words each): [Panel 2 key fact label, Panel 4 reader question].\n"
+        "- 'banner': punchy 4-6 word uppercase title.\n"
+        "Return ONLY raw JSON with keys: panels, poses, scenes, captions, banner.\n"
         f"Title: {headline}\nSummary: {summary}"
     )
 
-    if api_key:
-        try:
-            response = requests.post(
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                "gemini-2.5-flash:generateContent",
-                params={"key": api_key},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"responseMimeType": "application/json"},
-                },
-                timeout=30,
-            )
-            response.raise_for_status()
-            raw_response = response.json()["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = _normalize_story_copy(_parse_story_json(raw_response), headline, summary)
-            if parsed is not None:
-                return parsed
-        except Exception as error:
-            print(f"Gemini copy failed, trying Cloudflare Llama: {error}", flush=True)
-
-    if account_id and api_token:
-        try:
-            response = requests.post(
-                "https://api.cloudflare.com/client/v4/accounts/"
-                f"{account_id}/ai/run/@cf/meta/llama-3.1-8b-instruct-fp8-fast",
-                headers={"Authorization": f"Bearer {api_token}"},
-                json={
-                    "messages": [
-                        {"role": "system", "content": "Return only valid JSON."},
-                        {"role": "user", "content": prompt},
-                    ]
-                },
-                timeout=30,
-            )
-            response.raise_for_status()
-            raw_response = response.json()["result"].get("response")
-            return _normalize_story_copy(_parse_story_json(raw_response), headline, summary)
-        except Exception as error:
-            print(f"Cloudflare Llama copy failed: {error}", flush=True)
+    try:
+        response = requests.post(
+            "https://api.cloudflare.com/client/v4/accounts/"
+            f"{account_id}/ai/run/@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+            headers={"Authorization": f"Bearer {api_token}"},
+            json={
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You output only valid, complete JSON objects with no markdown or commentary.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                "max_tokens": 750,
+                "temperature": 0.35,
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        raw_response = response.json()["result"].get("response")
+        parsed = _normalize_story_copy(_parse_story_json(raw_response), headline, summary)
+        if parsed is None:
+            print(f"Cloudflare Llama returned unexpected JSON shape: {str(raw_response)[:240]}", flush=True)
+        return parsed
+    except Exception as error:
+        print(f"Cloudflare Llama copy failed: {error}", flush=True)
 
     return None
 
@@ -717,44 +1112,67 @@ def _parse_story_json(raw_response) -> dict:
     raise ValueError("No valid JSON object found")
 
 
+def _extract_string_item(item) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ("text", "dialogue", "line", "scene", "description", "content", "pose"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
 def _normalize_story_copy(
     payload: dict, headline: str, summary: str
-) -> Optional[tuple[list[str], list[str], dict[int, str], Optional[str]]]:
+) -> Optional[tuple[list[str], list[str], dict[int, str], Optional[str], list[str]]]:
     if not isinstance(payload, dict):
         return None
     raw_panels = payload.get("panels")
-    if (
-        not isinstance(raw_panels, list)
-        or len(raw_panels) != 4
-        or any(not isinstance(item, str) or not item.strip() for item in raw_panels)
-    ):
+    if not isinstance(raw_panels, list) or len(raw_panels) < 4:
         return None
 
-    panels = [_clamp_complete_sentence(item, max_words=13) for item in raw_panels]
+    extracted_panels = [_extract_string_item(item) for item in raw_panels[:4]]
+    if any(not text for text in extracted_panels):
+        return None
+
+    panels = [_clamp_complete_sentence(item, max_words=13) for item in extracted_panels]
 
     raw_scenes = payload.get("scenes")
     scenes: list[str] = []
     for idx in range(4):
-        if (
-            isinstance(raw_scenes, list)
-            and len(raw_scenes) > idx
-            and isinstance(raw_scenes[idx], str)
-            and len(raw_scenes[idx].strip()) > 5
-        ):
-            scenes.append(_wrap_vibrant_scene_prompt(_clean_text(raw_scenes[idx]), idx))
+        scene_text = (
+            _extract_string_item(raw_scenes[idx])
+            if isinstance(raw_scenes, list) and len(raw_scenes) > idx
+            else ""
+        )
+        if len(scene_text) > 5:
+            scenes.append(_format_flux_scene(_clean_text(scene_text)))
         else:
             scenes.append("")
 
+    raw_poses = payload.get("poses")
+    poses: list[str] = []
+    for idx in range(4):
+        pose_text = (
+            _extract_string_item(raw_poses[idx]).casefold()
+            if isinstance(raw_poses, list) and len(raw_poses) > idx
+            else ""
+        )
+        poses.append(pose_text if pose_text in KNOWN_MASCOT_NAMES else "")
+
     raw_captions = payload.get("captions")
     captions: dict[int, str] = {}
-    if isinstance(raw_captions, list) and len(raw_captions) >= 1 and isinstance(raw_captions[0], str):
-        c1 = _clean_text(raw_captions[0]).upper()
-        captions[1] = c1 if not panels[1].upper().startswith(c1[:12]) else "KEY FACT FROM THE STORY."
+    first_cap = _extract_string_item(raw_captions[0]) if isinstance(raw_captions, list) and len(raw_captions) >= 1 else ""
+    if first_cap:
+        c1 = _clean_text(first_cap).upper()
+        captions[1] = c1 if not panels[1].upper().startswith(c1[:12]) else "KEY INSIGHT FROM THE STORY."
     else:
-        captions[1] = "KEY FACT FROM THE STORY."
+        captions[1] = "KEY INSIGHT FROM THE STORY."
 
-    if isinstance(raw_captions, list) and len(raw_captions) >= 2 and isinstance(raw_captions[1], str):
-        q = _clean_text(raw_captions[1]).upper()
+    second_cap = _extract_string_item(raw_captions[1]) if isinstance(raw_captions, list) and len(raw_captions) >= 2 else ""
+    if second_cap:
+        q = _clean_text(second_cap).upper()
         captions[3] = q if q != panels[3].upper() else _clean_closing_question(headline)
     else:
         captions[3] = _clean_closing_question(headline)
@@ -765,11 +1183,11 @@ def _normalize_story_copy(
         if isinstance(raw_banner, str) and 2 <= len(raw_banner.split()) <= 8
         else _banner_title(headline)
     )
-    return panels, scenes, captions, banner
+    return panels, scenes, captions, banner, poses
 
 
 def _banner_title(headline: str) -> str:
-    stop = {"a", "an", "the", "of", "in", "on", "to", "for", "says", "said"}
+    stop = {"a", "an", "the", "of", "in", "on", "to", "for", "says", "said", "joins", "next"}
     words = [
         w.strip(".,:;!?()[]{}\"'")
         for w in headline.split()
@@ -860,14 +1278,24 @@ def _draw_bubbly_speech_bubble(
     draw: ImageDraw.ImageDraw,
     text: str,
     uppercase: bool = False,
+    robot_on_right: bool = False,
 ) -> None:
     display_text = text.upper() if uppercase else text
-    left, top = 272, 14
-    right, bottom = PANEL_SIZE[0] - 16, 138
-
-    tail_start = (left + 30, bottom - 6)
-    tail_end = (left + 74, bottom - 6)
-    tail_tip = (MASCOT_MOUTH[0] + 20, MASCOT_MOUTH[1] - 24)
+    if robot_on_right:
+        left, top = 16, 14
+        right, bottom = left + 332, 138
+        tail_start = (right - 74, bottom - 6)
+        tail_end = (right - 30, bottom - 6)
+        tail_tip = (
+            PANEL_SIZE[0] - MASCOT_MOUTH[0] - 20,
+            MASCOT_MOUTH[1] - 24,
+        )
+    else:
+        left, top = 272, 14
+        right, bottom = PANEL_SIZE[0] - 16, 138
+        tail_start = (left + 30, bottom - 6)
+        tail_end = (left + 74, bottom - 6)
+        tail_tip = (MASCOT_MOUTH[0] + 20, MASCOT_MOUTH[1] - 24)
 
     draw.polygon((tail_start, tail_tip, tail_end), fill="white")
     draw.rounded_rectangle(
@@ -910,22 +1338,60 @@ def _draw_footer_line(draw: ImageDraw.ImageDraw, caption: str) -> None:
     text = caption.upper()
     font_size = 17
     font = _bubbly_font(font_size, bold=True)
-    max_width = PANEL_SIZE[0] - 32
+    max_width = PANEL_SIZE[0] - 56
     while draw.textbbox((0, 0), text, font=font)[2] > max_width and font_size > 11:
         font_size -= 1
         font = _bubbly_font(font_size, bold=True)
 
     bounds = draw.textbbox((0, 0), text, font=font)
-    x = PANEL_SIZE[0] - (bounds[2] - bounds[0]) - 16
-    y = PANEL_SIZE[1] - (bounds[3] - bounds[1]) - 14
-    draw.text(
-        (x, y),
-        text,
-        fill=COLORS["ink"],
-        font=font,
-        stroke_width=3,
-        stroke_fill="white",
+    padding_x = 12
+    padding_y = 7
+    text_width = bounds[2] - bounds[0]
+    text_height = bounds[3] - bounds[1]
+    badge_width = text_width + padding_x * 2
+    badge_height = text_height + padding_y * 2
+    right = PANEL_SIZE[0] - 16
+    bottom = PANEL_SIZE[1] - 12
+    left = right - badge_width
+    top = bottom - badge_height
+    draw.rounded_rectangle(
+        (left, top, right, bottom),
+        radius=12,
+        fill="#FFFDF6",
+        outline="#18202A",
+        width=2,
     )
+    draw.text(
+        (left + padding_x - bounds[0], top + padding_y - bounds[1]),
+        text,
+        fill="#18202A",
+        font=font,
+    )
+
+
+_draw_caption = _draw_footer_line
+
+
+def _add_sticker_border(
+    cutout: Image.Image, pad: int = 10, border_radius: int = 5
+) -> Image.Image:
+    cutout = cutout.convert("RGBA")
+    padded = Image.new(
+        "RGBA",
+        (cutout.width + pad * 2, cutout.height + pad * 2),
+        (0, 0, 0, 0),
+    )
+    padded.alpha_composite(cutout, (pad, pad))
+
+    silhouette_alpha = (
+        padded.getchannel("A")
+        .filter(ImageFilter.MaxFilter(border_radius * 2 + 1))
+        .filter(ImageFilter.GaussianBlur(0.6))
+    )
+    sticker = Image.new("RGBA", padded.size, "white")
+    sticker.putalpha(silhouette_alpha)
+    sticker.alpha_composite(padded)
+    return sticker
 
 
 def _compose_bubbly_comic(
@@ -966,10 +1432,8 @@ def _compose_bubbly_comic(
             PANEL_SIZE,
             method=Image.Resampling.LANCZOS,
         )
-        # Boost background saturation so scenes pop with rich, cheerful color
         vibrant_bg = ImageEnhance.Color(fitted).enhance(1.22).convert("RGBA")
 
-        # Soft ground shadow under your robot
         shadow = Image.new("RGBA", PANEL_SIZE, (0, 0, 0, 0))
         ImageDraw.Draw(shadow).ellipse(
             (46, PANEL_SIZE[1] - 34, 256, PANEL_SIZE[1] - 8),
@@ -977,13 +1441,20 @@ def _compose_bubbly_comic(
         )
         vibrant_bg.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(10)))
 
-        # Composite your exact robot mascot from scene_art/
-        mascot = ImageOps.contain(
+        mascot_art = ImageOps.contain(
             mascots[index].convert("RGBA"),
             MASCOT_SIZE,
             method=Image.Resampling.LANCZOS,
         )
-        mascot_pos = (14, PANEL_SIZE[1] - mascot.height - 8)
+        sticker_pad = 10
+        mascot = _add_sticker_border(mascot_art, pad=sticker_pad)
+        robot_on_right = index % 2 == 1
+        mascot_art_x = (
+            PANEL_SIZE[0] - mascot_art.width - 14 if robot_on_right else 14
+        )
+        mascot_x = mascot_art_x - sticker_pad
+        mascot_y = PANEL_SIZE[1] - mascot_art.height - 10 - sticker_pad
+        mascot_pos = (mascot_x, mascot_y)
         vibrant_bg.alpha_composite(mascot, mascot_pos)
 
         panel_draw = ImageDraw.Draw(vibrant_bg)
@@ -991,6 +1462,7 @@ def _compose_bubbly_comic(
             panel_draw,
             panels[index].dialogue,
             uppercase=(index != 0),
+            robot_on_right=robot_on_right,
         )
         if panels[index].caption:
             _draw_footer_line(panel_draw, panels[index].caption)
