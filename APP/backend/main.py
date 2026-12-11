@@ -31,6 +31,7 @@ from .story_text import is_comic_available
 
 # ---- Find the two comic generators (original and v2) ----
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+FRONTEND_DIR = Path(__file__).resolve().parents[1] / "frontend"
 COMIC_ROOT = PROJECT_ROOT / "PanelPulse_ComicGenerator"
 if str(COMIC_ROOT) not in sys.path:
     sys.path.insert(0, str(COMIC_ROOT))
@@ -109,6 +110,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.mount("/frontend", StaticFiles(directory=FRONTEND_DIR), name="frontend")
 app.mount("/comics", StaticFiles(directory=OUTPUT_DIR), name="comics")
 app.mount(
     "/cached-comics",
@@ -157,6 +159,11 @@ def stop_scheduler() -> None:
 # ---- Basic routes ----
 @app.get("/", response_class=FileResponse)
 def root() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "index.html")
+
+
+@app.get("/demo", response_class=FileResponse)
+def demo() -> FileResponse:
     return FileResponse(Path(__file__).with_name("newslens_demo.html"))
 
 

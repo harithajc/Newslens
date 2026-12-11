@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f5ef">
+  <title>NewsLens - Your daily briefing</title>
+  <link rel="stylesheet" href="/frontend/styles.css">
+</head>
+<body>
+  <div class="page-glow page-glow-one" aria-hidden="true"></div>
+  <div class="page-glow page-glow-two" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <a class="brand" href="#" aria-label="NewsLens home">
+      <span class="brand-mark">N</span>
+      <span>NewsLens</span>
+    </a>
+    <nav class="main-nav" aria-label="Main navigation">
+      <button class="nav-button active" data-view="brief" type="button">Today</button>
+      <button class="nav-button" data-view="lab" type="button">Comic Lab</button>
+    </nav>
+    <div class="header-actions">
+      <span id="server-status" class="server-status" role="status">
+        <span class="status-dot"></span>
+        Connecting...
+      </span>
+      <button id="settings-button" class="icon-button" type="button" aria-label="Server settings" title="Server settings">
+        <span aria-hidden="true">&#9881;</span>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <section id="brief-view" class="view">
+      <div class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow">A calmer way to catch up</p>
+          <h1>Your day,<br><em>made clear.</em></h1>
+          <p class="hero-text">A short, honest briefing from Times of India - without ads, endless scrolling, or click-tracking.</p>
+          <div class="hero-actions">
+            <button id="refresh-button" class="primary-button" type="button">
+              <span class="button-icon" aria-hidden="true">&#8635;</span>
+              Refresh today's news
+            </button>
+            <button id="scroll-to-news" class="text-button" type="button">Browse stories <span aria-hidden="true">&#8595;</span></button>
+          </div>
+        </div>
+
+        <aside class="hero-card" aria-label="NewsLens overview">
+          <div class="hero-card-top">
+            <span class="mini-label">TODAY'S BRIEF</span>
+            <span id="brief-date" class="brief-date"></span>
+          </div>
+          <div class="hero-card-count">
+            <strong id="story-count">--</strong>
+            <span>stories<br>ready</span>
+          </div>
+          <div class="hero-card-footer">
+            <span><i class="pulse-dot"></i> Fresh from TOI</span>
+            <span>No tracking</span>
+          </div>
+        </aside>
+      </div>
+
+      <section id="news-section" class="news-section" aria-labelledby="news-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">The latest brief</p>
+            <h2 id="news-heading">What's happening</h2>
+          </div>
+          <p id="news-message" class="news-message" role="status">Loading stories...</p>
+        </div>
+
+        <div class="filter-bar">
+          <div id="section-filters" class="filter-chips" aria-label="Filter by section">
+            <button class="filter-chip active" data-section="" type="button">All</button>
+            <button class="filter-chip" data-section="Top" type="button">Top</button>
+            <button class="filter-chip" data-section="India" type="button">India</button>
+            <button class="filter-chip" data-section="Business" type="button">Business</button>
+            <button class="filter-chip" data-section="World" type="button">World</button>
+            <button class="filter-chip" data-section="Sports" type="button">Sports</button>
+          </div>
+          <label class="search-box">
+            <span aria-hidden="true">&#128269;</span>
+            <span class="sr-only">Search stories</span>
+            <input id="story-search" type="search" placeholder="Search stories..." autocomplete="off">
+          </label>
+        </div>
+
+        <div id="story-grid" class="story-grid" aria-live="polite"></div>
+        <div id="empty-state" class="empty-state" hidden>
+          <span class="empty-icon" aria-hidden="true">&#9783;</span>
+          <h3>No stories found</h3>
+          <p>Try another section or search phrase.</p>
+        </div>
+      </section>
+    </section>
+
+    <section id="lab-view" class="view" hidden>
+      <div class="lab-hero">
+        <div>
+          <p class="eyebrow">PanelPulse comic lab</p>
+          <h1>Turn a headline<br><em>into a story.</em></h1>
+          <p class="hero-text">Give the comic maker a headline and a short summary. It builds a four-panel explanation using only the words you provide.</p>
+        </div>
+        <div class="lab-badge">
+          <span>4</span>
+          <p>simple<br>panels</p>
+        </div>
+      </div>
+
+      <div class="lab-layout">
+        <form id="comic-form" class="lab-form">
+          <label>
+            <span>Headline</span>
+            <input id="manual-headline" maxlength="300" placeholder="Type a news headline..." required>
+          </label>
+          <label>
+            <span>Short summary <small>optional</small></span>
+            <textarea id="manual-summary" maxlength="2000" rows="5" placeholder="Add the key facts in a few sentences..."></textarea>
+          </label>
+          <label>
+            <span>Source link <small>optional</small></span>
+            <input id="manual-source" maxlength="2048" type="url" value="https://timesofindia.indiatimes.com/" placeholder="https://...">
+          </label>
+          <label>
+            <span>Comic style</span>
+            <select id="manual-style">
+              <option value="auto">Auto - choose the best fit</option>
+              <option value="comic_strip">Comic strip</option>
+              <option value="editorial">Editorial storyboard</option>
+            </select>
+          </label>
+          <button id="make-comic-button" class="primary-button full-button" type="submit">
+            Make my comic <span aria-hidden="true">&#8594;</span>
+          </button>
+        </form>
+
+        <aside class="lab-preview">
+          <div class="preview-heading">
+            <div>
+              <p class="eyebrow">Live preview</p>
+              <h2>Your comic</h2>
+            </div>
+            <span id="preview-style" class="style-pill">Auto</span>
+          </div>
+          <div id="manual-comic-result" class="comic-preview" role="status">
+            <div class="preview-placeholder">
+              <span class="preview-spark" aria-hidden="true">&#10022;</span>
+              <h3>Ready when you are</h3>
+              <p>Your four-panel comic will appear here.</p>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <div class="example-row">
+        <p>Need inspiration?</p>
+        <div id="example-buttons" class="example-buttons"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div>
+      <strong>NewsLens</strong>
+      <span>A student project for a calmer daily briefing.</span>
+    </div>
+    <p>News headlines and summaries belong to Times of India. NewsLens provides short summaries and links to the original article.</p>
+  </footer>
+
+  <dialog id="comic-dialog" class="comic-dialog">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <div>
+          <p class="eyebrow">PanelPulse</p>
+          <h2 id="dialog-title">Story comic</h2>
+        </div>
+        <button id="close-dialog" class="icon-button" type="button" aria-label="Close comic">&times;</button>
+      </div>
+      <div id="dialog-result" class="dialog-result" role="status"></div>
+      <div class="dialog-actions">
+        <label>
+          <span>Style</span>
+          <select id="dialog-style">
+            <option value="auto">Auto</option>
+            <option value="comic_strip">Comic strip</option>
+            <option value="editorial">Editorial storyboard</option>
+          </select>
+        </label>
+        <button id="regenerate-comic" class="secondary-button" type="button">Regenerate</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="settings-dialog" class="settings-dialog">
+    <form method="dialog" class="settings-shell">
+      <div class="dialog-header">
+        <div>
+          <p class="eyebrow">Connection</p>
+          <h2>Server settings</h2>
+        </div>
+        <button class="icon-button" value="cancel" aria-label="Close settings">&times;</button>
+      </div>
+      <label>
+        <span>NewsLens server address</span>
+        <input id="server-address" type="url" placeholder="http://127.0.0.1:8000">
+      </label>
+      <p class="settings-help">Leave blank to use this website's address. Change it only when the API runs on another port or host.</p>
+      <button id="save-settings" class="primary-button" value="default">Save and reconnect</button>
+    </form>
+  </dialog>
+
+  <script src="/frontend/app.js" defer></script>
+</body>
+</html>
