@@ -27,6 +27,7 @@ from .database import (
     save_stories,
 )
 from .fetch_news import fetch_all_feeds
+from .ranker import rank_articles
 from .story_text import is_comic_available
 
 # ---- Find the two comic generators (original and v2) ----
@@ -187,7 +188,7 @@ def read_stories(limit: int = 50, section: Optional[str] = None) -> List[Dict[st
                 "sensitive": comic_v2.is_sensitive(headline, summary),
             }
         )
-    return enriched_stories
+    return rank_articles(enriched_stories)
 
 
 @app.post("/api/refresh")
