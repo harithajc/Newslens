@@ -6,6 +6,48 @@
   <meta name="theme-color" content="#f8f5ef">
   <title>NewsLens - Your daily briefing</title>
   <link rel="stylesheet" href="/frontend/styles.css">
+  <style>
+dialog.comic-dialog[open],
+.comic-dialog .dialog-shell {
+  max-height: 94vh !important;
+  height: auto !important;
+  overflow: hidden !important;
+  padding: 12px 18px !important;
+}
+.comic-dialog .dialog-header {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  margin-bottom: 8px !important;
+}
+.comic-dialog .dialog-header .eyebrow {
+  display: none !important;
+}
+.comic-dialog .dialog-header h2 {
+  font-size: 1rem !important;
+  line-height: 1.2 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  margin: 0 !important;
+}
+.comic-dialog .dialog-result {
+  max-height: none !important;
+  height: auto !important;
+  overflow: visible !important;
+}
+.comic-dialog .comic-image,
+.comic-dialog .dialog-result img {
+  max-height: calc(100vh - 145px) !important;
+  max-width: 100% !important;
+  width: auto !important;
+  height: auto !important;
+  object-fit: contain !important;
+  display: block !important;
+  margin: 0 auto !important;
+}
+  </style>
 </head>
 <body>
   <div class="page-glow page-glow-one" aria-hidden="true"></div>
