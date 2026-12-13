@@ -9,6 +9,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -28,10 +29,10 @@ API_URL = (
     "{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
 )
 
-PANEL_SIZE = (620, 440)
-MARGIN = 22
+PANEL_SIZE = (620, 324)
+MARGIN = 12
 GUTTER = 16
-HEADER_HEIGHT = 72
+HEADER_HEIGHT = 52
 CANVAS_SIZE = (
     MARGIN * 2 + PANEL_SIZE[0] * 2 + GUTTER,
     MARGIN * 2 + PANEL_SIZE[1] * 2 + GUTTER + HEADER_HEIGHT,
@@ -39,8 +40,8 @@ CANVAS_SIZE = (
 BACKGROUND_SLOTS = (0, 1, 2, 3)
 
 MASCOT_CROP_RIGHT = 0.52
-MASCOT_SIZE = (300, 365)
-MASCOT_MOUTH = (228, 192)
+MASCOT_SIZE = (300, 173)
+MASCOT_MOUTH = (124, 222)
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 KNOWN_MASCOT_NAMES = {
@@ -862,6 +863,58 @@ def _clean_text(value: str) -> str:
     return " ".join(text.split())
 
 
+def _simplify_news_text(value: str) -> str:
+    text = _clean_text(value)
+    translations = (
+        (
+            r"\bCPI\s+and\s+WPI\s+affect\s+prices\s+(?:families|households|people)\s+pay\b",
+            "rising prices affect family budgets",
+        ),
+        (r"\bCPI\s+and\s+WPI\s+outlook\b", "everyday price outlook"),
+        (r"\bCPI\s+and\s+WPI\s+(?:data|figures|numbers)\b", "data on everyday prices"),
+        (r"\bCPI\s+and\s+WPI\b", "prices people and shops pay"),
+        (r"\bCPI\s+outlook\b", "everyday price outlook"),
+        (r"\bWPI\s+outlook\b", "shop price outlook"),
+        (r"\bCPI\s+data\b", "data on prices people pay"),
+        (r"\bWPI\s+data\b", "data on prices shops pay"),
+        (r"\bCPI\s+numbers\b", "price data people pay"),
+        (r"\bWPI\s+numbers\b", "price data shops pay"),
+        (r"\bCPI\b", "prices people pay"),
+        (r"\bWPI\b", "prices shops pay"),
+        (r"\bECB\b", "European central bank"),
+        (r"\bBOJ\b", "Japanese central bank"),
+        (r"\bSEBI['’]s\b", "India's market watchdog's"),
+        (r"\bSEBI\b", "India's market watchdog"),
+        (r"\bCFOs\b", "company finance chiefs"),
+        (r"\bCFO['’]s\b", "company finance chief's"),
+        (r"\bCFO\b", "company finance chief"),
+        (r"\bRBI\b", "India's central bank"),
+        (r"\bGDP\b", "the size of the country's economy"),
+        (r"\bIMF\b", "international lending group"),
+        (r"\bCEO\b", "company boss"),
+        (r"\bIPO\b", "first sale of company shares"),
+        (r"\bFDI\b", "investment from other countries"),
+        (r"\bGST\b", "goods tax"),
+        (r"\bEVs\b", "electric cars"),
+        (r"\bEV\b", "electric car"),
+        (r"\bAI\b", "computer tools"),
+        (r"\bconsumer price index\b", "average prices people pay"),
+        (r"\bwholesale price index\b", "average prices shops pay"),
+        (r"\bmonetary policy\b", "interest-rate plans"),
+        (r"\brepo rate\b", "key interest rate"),
+        (r"\bmarket volatility\b", "market swings"),
+        (r"\bliquidity\b", "available cash"),
+        (r"\btariff\b", "import tax"),
+        (r"\binflation outlook\b", "outlook for rising prices"),
+        (r"\binflation data\b", "data on rising prices"),
+        (r"\binflation rate\b", "rate of price increases"),
+        (r"\binflation\b", "rising prices"),
+    )
+    for pattern, simple_phrase in translations:
+        text = re.sub(pattern, simple_phrase, text, flags=re.IGNORECASE)
+    return text
+
+
 def _dynamic_fallback_visuals(headline: str) -> tuple[str, str, str]:
     stop = {
         "a", "an", "the", "of", "in", "on", "to", "for", "with", "by", "at",
@@ -910,37 +963,147 @@ def _topic_info(headline: str, summary: str = "") -> tuple[str, str, str, str, s
     return "general", "checkmark", prop, setting, closer
 
 
-def _format_flux_scene(scene_core: str) -> str:
+def _format_flux_scene(scene_core: str, color_mood: str = "soft pastel colors") -> str:
     return (
-        f"Vibrant 2D editorial cartoon illustration of {scene_core}, "
-        "clean scenic environment with soft depth and atmospheric lighting, "
-        "such as a sunlit landscape, warm interior, or softly lit stage, "
-        "balanced composition with details kept small in the middle or background, "
-        "no oversized foreground subjects, NO foreground animals, birds, branches, crowds, or giant objects, "
-        "bold clean black ink outlines, "
-        "warm expressive Pixar-inspired colors, no people, no human faces, no portraits, "
-        "no characters, no robots, no charts, no speech bubbles, no text, no signage, no letters"
+        f"Flat 2D editorial webcomic background illustration. {scene_core} "
+        f"Color mood: {color_mood}. Clean ink lines, soft pastel colors, "
+        "flat editorial comic illustration, empty scene with no people or animals. "
+        "Keep architectural and environmental details simple and uncluttered; "
+        "no characters, robots, charts, speech bubbles, text, signage, or letters."
     )
+
+
+def _fallback_template_type(headline: str) -> str:
+    templates = ("investigation", "discovery", "everyday")
+    digest = hashlib.sha256(_clean_text(headline).casefold().encode("utf-8")).digest()
+    return templates[digest[0] % len(templates)]
+
+
+def _story_focus(headline: str, summary: str) -> str:
+    stop_words = {
+        "a", "an", "the", "of", "in", "on", "to", "for", "with", "by", "at",
+        "from", "as", "is", "are", "was", "were", "and", "or", "but", "how",
+        "why", "what", "when", "where", "who", "says", "said", "day", "new",
+        "after", "amid", "over", "under", "into", "about", "announces", "plans",
+        "launches", "launch", "reveals", "report", "reports", "update", "could",
+        "will", "gets", "get", "has", "have", "had", "this", "that", "their",
+        "cancels", "cancel", "announces", "expands", "expansion", "faces",
+        "face", "plans", "plan", "begins", "begin", "makes", "make",
+        "reaches", "reach", "achieves", "achieve", "achieved", "records",
+        "recorded", "sets", "set", "hits", "hit", "wins", "won", "beats",
+        "beat",
+    }
+    words = re.findall(
+        r"[A-Za-z0-9][A-Za-z0-9'-]*", f"{headline} {summary}"
+    )
+    focus = []
+    seen = set()
+    for word in words:
+        if word.casefold() not in stop_words and word.casefold() not in seen:
+            focus.append(word)
+            seen.add(word.casefold())
+        if len(focus) == 4:
+            break
+    return " ".join(focus[:4]) or "today's news"
+
+
+def _setting_anchor(headline: str, summary: str, suggested: str = "") -> str:
+    story_text = f"{headline} {summary}".casefold()
+    if re.search(r"\b(airline|airport|flight|aviation|aircraft)\b", story_text):
+        location = "an airline operations room beside a modern airport terminal"
+    elif re.search(r"\b(electric vehicle|ev|tesla|evs|battery)\b", story_text):
+        location = "an electric-vehicle test track beside an automotive battery lab"
+    elif re.search(r"\b(toll|highway|expressway|motorway)\b", story_text):
+        location = "a highway toll plaza with express lanes and toll booths"
+    elif re.search(r"\b(cricket|football|stadium|match|tournament|sports?)\b", story_text):
+        location = "a local stadium with a marked field and spectator stands"
+    elif re.search(r"\b(train|metro|rail|bus|transit)\b", story_text):
+        location = "a city transit station with platforms and route maps"
+    elif re.search(r"\b(technology|tech|software|smartphone|device|ai)\b", story_text):
+        location = "a product-testing lab with prototype benches and workstations"
+    else:
+        _, _, _, topic_setting, _ = _topic_info(headline, summary)
+        location = topic_setting
+
+    focus = _story_focus(headline, summary)
+    proposed = _clean_text(suggested)
+    if proposed:
+        proposed = proposed.rstrip(" .")
+        proposed_words = {
+            word.casefold()
+            for word in re.findall(r"[A-Za-z0-9][A-Za-z0-9'-]*", proposed)
+        }
+        focus_words = {
+            word.casefold()
+            for word in re.findall(r"[A-Za-z0-9][A-Za-z0-9'-]*", focus)
+        }
+        if focus_words.issubset(proposed_words):
+            return proposed
+        location = proposed
+    return f"{location}, tailored around the {focus} story"
+
+
+def _fallback_color_mood(headline: str, summary: str) -> str:
+    topic, _, _, _, _ = _topic_info(headline, summary)
+    palettes = {
+        "transport": ("sky blue and warm coral", "mint green and golden yellow", "teal and soft apricot"),
+        "sports": ("fresh green and sunny gold", "sky blue and coral red", "mint and warm orange"),
+        "health": ("calm teal and soft peach", "sage green and pale lemon", "aqua and warm coral"),
+        "money": ("mint green and muted gold", "soft blue and peach", "sage and warm cream"),
+        "politics": ("navy blue and pale gold", "soft teal and warm cream", "dusty blue and coral"),
+        "cinema": ("lavender and muted gold", "soft rose and indigo", "peach and violet"),
+        "general": ("soft blue and warm cream", "sage green and pale peach", "lavender and soft yellow"),
+    }
+    options = palettes.get(topic, ("soft blue and warm cream", "sage green and pale peach", "lavender and soft yellow"))
+    digest = hashlib.sha256(_clean_text(headline).casefold().encode("utf-8")).digest()
+    focus = _story_focus(headline, summary)
+    return f"{options[digest[1] % len(options)]}, with subtle accents inspired by {focus}"
+
+
+def _template_camera(template_type: str, panel_index: int) -> tuple[str, str]:
+    shots = {
+        "investigation": (
+            ("wide establishing shot", "0.85x"),
+            ("close-up upper-body reaction shot with spiky burst composition", "1.30x"),
+            ("medium shot", "1.0x"),
+            ("full-body shot", "0.90x"),
+        ),
+        "discovery": (
+            ("medium shot", "1.0x"),
+            ("wide establishing shot", "0.85x"),
+            ("close-up shot", "1.25x"),
+            ("full-body shot", "0.90x"),
+        ),
+        "everyday": (
+            ("wide establishing shot", "0.85x"),
+            ("medium shot", "1.0x"),
+            ("medium shot", "1.0x"),
+            ("close-up shot", "1.25x"),
+        ),
+    }
+    return shots[template_type][panel_index]
 
 
 def _wrap_vibrant_scene_prompt(
     prop_description: str,
     panel_index: int,
     setting_description: str = "",
+    template_type: str = "everyday",
+    color_mood: str = "soft pastel colors",
 ) -> str:
-    base_setting = (
-        setting_description
-        or "a warm sunlit scenic park with lush trees, pathway, and clear blue sky"
+    anchor = setting_description or "a story-specific editorial setting"
+    framing, scale = _template_camera(template_type, panel_index)
+    marker = (
+        f"Template type: {template_type}. Setting anchor: {anchor}. "
+        f"Color mood: {color_mood}. Camera framing: {framing} ({scale}). "
     )
-    if panel_index == 0:
-        core = f"a wide establishing view of {base_setting} with {prop_description} on the lower-right side"
-    elif panel_index == 1:
-        core = f"a detailed close-up illustration of {prop_description} on the right side inside {base_setting}"
-    elif panel_index == 2:
-        core = f"dramatic spotlight angle of {prop_description} glowing on the right side inside {base_setting}"
-    else:
-        core = f"a warm golden-hour sunset scene of {base_setting} with {prop_description} on the right side"
-    return _format_flux_scene(core)
+    if template_type == "discovery" and panel_index == 2:
+        marker += "Leave clear space for one small, separate SFX overlay. "
+    elif template_type == "investigation" and panel_index == 1:
+        marker += "Leave room for a short spiky reaction burst bubble. "
+    elif template_type == "everyday" and panel_index == 3:
+        marker += "Frame the final close-up for the takeaway. "
+    return _format_flux_scene(marker + f"Show only {anchor} from this camera angle.", color_mood)
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -978,31 +1141,50 @@ def _clamp_complete_sentence(text: str, max_words: int = 12) -> str:
 
 
 def _build_panels(headline: str, summary: str) -> list[Panel]:
+    original_headline = headline
+    headline = _simplify_news_text(headline)
+    summary = _simplify_news_text(summary)
     sentences = [
         s for s in _split_sentences(summary)
         if s.casefold().rstrip(".!") != headline.casefold().rstrip(".!")
     ]
-    _, _, prop_desc, setting_desc, closer_bubble = _topic_info(headline, summary)
-    hook = _clamp_complete_sentence(headline, max_words=11)
-    core_fact = _clamp_complete_sentence(
-        sentences[0] if sentences else headline,
-        max_words=12,
+    _, _, _, _, closer_bubble = _topic_info(headline, summary)
+    template_type = _fallback_template_type(original_headline)
+    setting_desc = _setting_anchor(headline, summary)
+    color_mood = _fallback_color_mood(headline, summary)
+    hook = _clamp_complete_sentence(headline, max_words=10)
+    impact_source = (
+        sentences[0] if len(sentences) > 1 else "This could affect everyday plans."
     )
-    impact_source = sentences[1] if len(sentences) > 1 else (sentences[0] if sentences else headline)
-    key_impact = _clamp_complete_sentence(impact_source, max_words=12)
+    action_source = (
+        sentences[1]
+        if len(sentences) > 1
+        else (sentences[0] if sentences else "The next step is not yet clear.")
+    )
+    core_fact = _clamp_complete_sentence(impact_source, max_words=10)
+    key_impact = _clamp_complete_sentence(action_source, max_words=10)
     footer_question = _clean_closing_question(headline)
-
-    story_lines = (hook, core_fact, key_impact, closer_bubble)
-    panel_two_footer = "KEY INSIGHT FROM THE STORY."
+    story_lines = [
+        hook,
+        core_fact,
+        key_impact,
+        _clamp_complete_sentence(closer_bubble, max_words=9),
+    ]
 
     return [
         Panel(
             dialogue=story_lines[index],
-            prompt=_wrap_vibrant_scene_prompt(prop_desc, index, setting_desc),
+            prompt=_wrap_vibrant_scene_prompt(
+                "", index, setting_desc, template_type, color_mood
+            ),
             caption=(
-                panel_two_footer
+                " ".join(core_fact.rstrip(".!?").split()[:5]).upper()
                 if index == 1
-                else (footer_question if index == 3 else None)
+                else (
+                    " ".join(footer_question.split()[:9]).upper()
+                    if index == 3
+                    else None
+                )
             ),
         )
         for index in range(4)
@@ -1052,20 +1234,25 @@ def _generate_story_copy(
     prompt = (
         "Turn this news story into a crisp 4-panel webcomic script.\n"
         "STRICT RULES:\n"
-        "- 'panels': array of 4 complete sentences (6-11 words each):\n"
-        "  1) Catchy conversational hook\n"
-        "  2) Main fact in plain everyday words\n"
-        "  3) Key detail or why it matters\n"
-        "  4) Specific upbeat takeaway (NOT a question, generic lines avoided)\n"
+        "- Choose 'template_type' as exactly investigation, discovery, or everyday, matching the story mood.\n"
+        "  investigation: use a spiky bubble for panel 2; discovery: add a separate one-word SFX beside panel 3; everyday: close on panel 4.\n"
+        "- Invent one unique, article-specific 'setting_anchor' location and a tailored pastel 'color_mood'.\n"
+        "  Use that exact same setting_anchor for every panel; only camera angle/framing changes.\n"
+        "- Explain this as if telling a friend, in plain everyday English. Avoid technical jargon.\n"
+        "  Never leave acronyms unexplained: CPI means prices people pay; WPI means prices shops pay;\n"
+        "  ECB means Europe's central bank; BOJ means Japan's central bank; SEBI is India's group that oversees stock markets;\n"
+        "  CFO means the company finance chief. Translate terms into simple meaning instead of repeating the acronym.\n"
+        "- 'panels': array of 4 concise, natural dialogue bubbles, at most 10 words each:\n"
+        "  1) What happened in simple words; 2) why it matters to everyday people;\n"
+        "  3) the main twist or action; 4) a simple, useful takeaway.\n"
         "- 'poses': array of 4 DISTINCT robot pose names chosen ONLY from this list that genuinely fit each panel's topic and mood:\n"
         "  ['mascot_pointing', 'mascot_thinking', 'mascot_shocked', 'mascot_excited', 'mascot_thumbsup', 'newspaper', 'newspaper_calm', 'magnifier', 'checkmark', 'closing_calm', 'health', 'law', 'money', 'school', 'sports', 'transport', 'warning', 'weather']\n"
         "  (Only pick 'sports', 'health', 'law', 'money', 'school', 'transport', 'warning', or 'weather' when the story is actually about that topic!)\n"
-        "- 'scenes': array of 4 DIFFERENT concrete visual object/animal/setting descriptions (8-14 words each).\n"
-        "  Use clean soft-depth scenic environments and atmospheric settings, such as sunlit landscapes, warm interiors, or stage lighting.\n"
-        "  CRITICAL: NO foreground animals, birds, branches, crowds, or giant objects; scenes must contain zero people or human figures!\n"
-        "- 'captions': array of 2 short uppercase footer strings (3-5 words each): [Panel 2 key fact label, Panel 4 reader question].\n"
+        "- 'scenes': four camera framings of the same setting_anchor, with no people or animals.\n"
+        "- 'captions': array of two short badge strings: [Panel 2 key factual detail, Panel 4 closing question].\n"
         "- 'banner': punchy 4-6 word uppercase title.\n"
-        "Return ONLY raw JSON with keys: panels, poses, scenes, captions, banner.\n"
+        "Return ONLY raw JSON with keys: panels, poses, scenes, captions, banner, "
+        "setting_anchor, color_mood, template_type.\n"
         f"Title: {headline}\nSummary: {summary}"
     )
 
@@ -1128,6 +1315,9 @@ def _normalize_story_copy(
 ) -> Optional[tuple[list[str], list[str], dict[int, str], Optional[str], list[str]]]:
     if not isinstance(payload, dict):
         return None
+    original_headline = headline
+    headline = _simplify_news_text(headline)
+    summary = _simplify_news_text(summary)
     raw_panels = payload.get("panels")
     if not isinstance(raw_panels, list) or len(raw_panels) < 4:
         return None
@@ -1136,20 +1326,53 @@ def _normalize_story_copy(
     if any(not text for text in extracted_panels):
         return None
 
-    panels = [_clamp_complete_sentence(item, max_words=13) for item in extracted_panels]
+    panels = [
+        _clamp_complete_sentence(_simplify_news_text(item), max_words=10)
+        for item in extracted_panels
+    ]
 
     raw_scenes = payload.get("scenes")
+    first_scene = (
+        _extract_string_item(raw_scenes[0])
+        if isinstance(raw_scenes, list) and raw_scenes
+        else ""
+    )
+    template_match = re.search(
+        r"Template type:\s*(investigation|discovery|everyday)\b",
+        first_scene,
+        flags=re.IGNORECASE,
+    )
+    template_type = payload.get("template_type")
+    if template_type not in {"investigation", "discovery", "everyday"}:
+        template_type = (
+            template_match.group(1).casefold()
+            if template_match
+            else _fallback_template_type(original_headline)
+        )
+
+    anchor_match = re.search(
+        r"Setting anchor:\s*(.*?)(?:\. Camera framing:|\. Color mood:)",
+        first_scene,
+        flags=re.IGNORECASE,
+    )
+    suggested_anchor = payload.get("setting_anchor")
+    if not isinstance(suggested_anchor, str) or not suggested_anchor.strip():
+        suggested_anchor = anchor_match.group(1) if anchor_match else ""
+    anchor = _setting_anchor(headline, summary, suggested_anchor)
+
+    mood_match = re.search(r"Color mood:\s*(.*?)(?:\. Camera framing:|\. Show only:)", first_scene, flags=re.IGNORECASE)
+    color_mood = payload.get("color_mood")
+    if not isinstance(color_mood, str) or not color_mood.strip():
+        color_mood = mood_match.group(1).strip() if mood_match else ""
+    color_mood = _clean_text(color_mood) if isinstance(color_mood, str) else ""
+    if not color_mood or len(color_mood.split()) > 8:
+        color_mood = _fallback_color_mood(headline, summary)
+
     scenes: list[str] = []
     for idx in range(4):
-        scene_text = (
-            _extract_string_item(raw_scenes[idx])
-            if isinstance(raw_scenes, list) and len(raw_scenes) > idx
-            else ""
+        scenes.append(
+            _wrap_vibrant_scene_prompt("", idx, anchor, template_type, color_mood)
         )
-        if len(scene_text) > 5:
-            scenes.append(_format_flux_scene(_clean_text(scene_text)))
-        else:
-            scenes.append("")
 
     raw_poses = payload.get("poses")
     poses: list[str] = []
@@ -1165,21 +1388,27 @@ def _normalize_story_copy(
     captions: dict[int, str] = {}
     first_cap = _extract_string_item(raw_captions[0]) if isinstance(raw_captions, list) and len(raw_captions) >= 1 else ""
     if first_cap:
-        c1 = _clean_text(first_cap).upper()
+        c1 = " ".join(_simplify_news_text(first_cap).split()[:5]).upper()
         captions[1] = c1 if not panels[1].upper().startswith(c1[:12]) else "KEY INSIGHT FROM THE STORY."
     else:
-        captions[1] = "KEY INSIGHT FROM THE STORY."
+        fact_line = _split_sentences(summary)
+        fact_text = fact_line[0] if fact_line else headline
+        captions[1] = " ".join(_clamp_complete_sentence(fact_text, 5).rstrip(".").split()[:5]).upper()
 
     second_cap = _extract_string_item(raw_captions[1]) if isinstance(raw_captions, list) and len(raw_captions) >= 2 else ""
     if second_cap:
-        q = _clean_text(second_cap).upper()
-        captions[3] = q if q != panels[3].upper() else _clean_closing_question(headline)
+        q = " ".join(_simplify_news_text(second_cap).split()[:9]).upper()
+        captions[3] = (
+            q
+            if q.endswith("?") and q != panels[3].upper()
+            else _clean_closing_question(headline)
+        )
     else:
         captions[3] = _clean_closing_question(headline)
 
     raw_banner = payload.get("banner")
     banner = (
-        _clean_text(raw_banner)
+        _simplify_news_text(raw_banner)
         if isinstance(raw_banner, str) and 2 <= len(raw_banner.split()) <= 8
         else _banner_title(headline)
     )
@@ -1187,6 +1416,7 @@ def _normalize_story_copy(
 
 
 def _banner_title(headline: str) -> str:
+    headline = _simplify_news_text(headline)
     stop = {"a", "an", "the", "of", "in", "on", "to", "for", "says", "said", "joins", "next"}
     words = [
         w.strip(".,:;!?()[]{}\"'")
@@ -1279,9 +1509,15 @@ def _draw_bubbly_speech_bubble(
     text: str,
     uppercase: bool = False,
     robot_on_right: bool = False,
+    burst: bool = False,
+    sfx: bool = False,
 ) -> None:
     display_text = text.upper() if uppercase else text
-    if robot_on_right:
+    if sfx:
+        left, top = (PANEL_SIZE[0] - 166, 16) if robot_on_right else (18, 16)
+        right, bottom = left + 148, 92
+        tail_start = tail_end = tail_tip = (0, 0)
+    elif robot_on_right:
         left, top = 16, 14
         right, bottom = left + 332, 138
         tail_start = (right - 74, bottom - 6)
@@ -1297,16 +1533,38 @@ def _draw_bubbly_speech_bubble(
         tail_end = (left + 74, bottom - 6)
         tail_tip = (MASCOT_MOUTH[0] + 20, MASCOT_MOUTH[1] - 24)
 
-    draw.polygon((tail_start, tail_tip, tail_end), fill="white")
-    draw.rounded_rectangle(
-        (left, top, right, bottom),
-        radius=42,
-        fill="white",
-        outline=COLORS["ink"],
-        width=3,
-    )
-    draw.line((tail_start, tail_tip), fill=COLORS["ink"], width=3)
-    draw.line((tail_tip, tail_end), fill=COLORS["ink"], width=3)
+    if burst:
+        center_x = (left + right) / 2
+        center_y = (top + bottom) / 2
+        radius_x = (right - left) / 2
+        radius_y = (bottom - top) / 2
+        points = []
+        for point_index in range(24):
+            angle = (2 * math.pi * point_index / 24) - math.pi / 2
+            radius = 1.0 if point_index % 2 == 0 else 0.84
+            points.append(
+                (
+                    center_x + math.cos(angle) * radius_x * radius,
+                    center_y + math.sin(angle) * radius_y * radius,
+                )
+            )
+        draw.polygon(
+            points,
+            fill="#FFF1A8" if sfx else "white",
+            outline=COLORS["ink"],
+        )
+        draw.line(points + [points[0]], fill=COLORS["ink"], width=3)
+    else:
+        draw.polygon((tail_start, tail_tip, tail_end), fill="white")
+        draw.rounded_rectangle(
+            (left, top, right, bottom),
+            radius=42,
+            fill="white",
+            outline=COLORS["ink"],
+            width=3,
+        )
+        draw.line((tail_start, tail_tip), fill=COLORS["ink"], width=3)
+        draw.line((tail_tip, tail_end), fill=COLORS["ink"], width=3)
     _draw_sparkle(draw, left - 12, top + 18, size=7)
 
     inner_width = right - left - 34
@@ -1406,7 +1664,7 @@ def _compose_bubbly_comic(
 
     draw.rectangle((0, 0, CANVAS_SIZE[0], HEADER_HEIGHT), fill=COLORS["ink"])
     draw.text(
-        (MARGIN, 21),
+        (MARGIN, (HEADER_HEIGHT - 25) // 2),
         "PANELPULSE | AI-ASSISTED",
         fill="white",
         font=_bubbly_font(21, bold=True),
@@ -1417,7 +1675,7 @@ def _compose_bubbly_comic(
     source_text = f"SOURCE: {source}"
     source_width = draw.textbbox((0, 0), source_text, font=source_font)[2]
     draw.text(
-        (CANVAS_SIZE[0] - MARGIN - source_width, 24),
+        (CANVAS_SIZE[0] - MARGIN - source_width, (HEADER_HEIGHT - 22) // 2),
         source_text,
         fill="white",
         font=source_font,
@@ -1441,9 +1699,13 @@ def _compose_bubbly_comic(
         )
         vibrant_bg.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(10)))
 
+        close_up = "Camera framing: close-up" in panels[index].prompt
+        mascot_height = (
+            round(PANEL_SIZE[1] * 0.65) if close_up else MASCOT_SIZE[1]
+        )
         mascot_art = ImageOps.contain(
             mascots[index].convert("RGBA"),
-            MASCOT_SIZE,
+            (MASCOT_SIZE[0], mascot_height),
             method=Image.Resampling.LANCZOS,
         )
         sticker_pad = 10
@@ -1463,7 +1725,24 @@ def _compose_bubbly_comic(
             panels[index].dialogue,
             uppercase=(index != 0),
             robot_on_right=robot_on_right,
+            burst=(
+                index == 1
+                and "Template type: investigation" in panels[index].prompt
+            ),
         )
+        if index == 2 and "Template type: discovery" in panels[index].prompt:
+            sfx_options = ("PING!", "BEEP!", "WHOOSH!")
+            sfx_digest = hashlib.sha256(
+                panels[index].prompt.encode("utf-8")
+            ).digest()
+            _draw_bubbly_speech_bubble(
+                panel_draw,
+                sfx_options[sfx_digest[2] % len(sfx_options)],
+                uppercase=True,
+                robot_on_right=robot_on_right,
+                burst=True,
+                sfx=True,
+            )
         if panels[index].caption:
             _draw_footer_line(panel_draw, panels[index].caption)
 

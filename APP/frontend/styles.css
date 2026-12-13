@@ -808,8 +808,13 @@ textarea {
 }
 
 .comic-image {
+  max-height: 72vh;
+  max-width: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
   display: block;
-  width: 100%;
+  margin: 0 auto;
   border-radius: 18px;
 }
 
