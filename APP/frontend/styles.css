@@ -938,14 +938,57 @@ dialog {
   box-shadow: 0 24px 80px rgba(18, 61, 45, 0.28);
 }
 
+dialog.comic-dialog[open] {
+  max-height: 94vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 20px;
+}
+
 dialog::backdrop {
   background: rgba(20, 31, 26, 0.67);
   backdrop-filter: blur(7px);
 }
 
+.comic-dialog .dialog-shell {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+}
+
 .dialog-shell,
 .settings-shell {
   padding: 28px;
+}
+
+.comic-dialog .dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 0;
+  padding-bottom: 8px;
+}
+
+.comic-dialog .dialog-header > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.comic-dialog .dialog-header .eyebrow {
+  display: none;
+}
+
+.comic-dialog .dialog-header h2 {
+  overflow: hidden;
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .dialog-header {
@@ -968,8 +1011,22 @@ dialog::backdrop {
 }
 
 .dialog-result {
-  max-height: 64vh;
-  overflow: auto;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.comic-dialog .comic-image {
+  max-height: calc(100vh - 165px);
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.comic-dialog .comic-panels {
+  flex: 0 0 auto;
 }
 
 .dialog-actions {
@@ -978,6 +1035,13 @@ dialog::backdrop {
   align-items: flex-end;
   gap: 12px;
   margin-top: 18px;
+}
+
+.comic-dialog .dialog-actions {
+  flex-shrink: 0;
+  flex-direction: row;
+  align-items: center;
+  margin-top: 10px;
 }
 
 .dialog-actions label {
